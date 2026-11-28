@@ -74,6 +74,13 @@ private:
 
     std::mutex uiTaskMu_;
     std::vector<std::function<void()>> uiTasks_;
+
+    struct CachedCookie {
+        std::string value;
+        ULONGLONG tsMs = 0;
+    };
+    std::mutex cookieCacheMu_;
+    std::map<std::string, CachedCookie> cookieCache_;
 };
 
 } // namespace tfb

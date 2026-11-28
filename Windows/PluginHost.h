@@ -58,6 +58,10 @@ struct PluginInstanceWin {
     NPObject *elementObj = nullptr;
     bool destroyed = false;
     bool headless = false;
+    bool didSetWindow = false;
+    bool isShown = false;
+    int lastNpW = 0;
+    int lastNpH = 0;
 
     std::map<std::string, ActiveStreamWin *> streams;
     std::map<uint64_t, std::pair<void *, std::string>> pendingNotifies;
@@ -92,6 +96,7 @@ public:
     void setManualHidden(bool hidden);
     bool isManualHidden() const { return manualHidden_.load(); }
     void syncAllWindowPositions(); // Call when main window moves/resizes/minimizes/restores
+    void pumpMessages(DWORD maxMs); // Helper for headless smoke test loop
 
     // Lifecycle (async posted to PluginThread)
     void createInstance(const std::string &instanceId,
@@ -140,27 +145,28 @@ public:
 
 private:
     PluginHost() = default;
-    void pluginThreadMain(std::wstring dllPath, HANDLE readyEvent, bool *initOk, std::string *initErr);
     void postTask(std::function<void()> fn);
     void drainTasks();
     void applyGeometryOnThread(PluginInstanceWin *inst);
     void destroyInstanceOnThread(const std::string &instanceId);
     void deliverURLNotifyOnThread(PluginInstanceWin *inst, uint64_t notifyId, const std::string &url, NPReason reason);
 
-    // Trampoline session shared between UI thread (WebView2 prompt) and PluginThread
+    // Same-thread Win32 Fiber trampoline session (zero cross-thread deadlocks!)
     struct TrampolineSession {
         uint32_t callId = 0;
-        std::mutex mu;
-        std::condition_variable cv;
-        bool hasUiPacket = false;
+        PluginHost *host = nullptr;
+        std::string instanceId;
+        std::string method;
+        JsonValue argsArr;
+
+        LPVOID callFiber = nullptr;
+        bool finished = false;
         std::string uiPacketJson;      // Either {"trampolineEval":...} or {"done":true,...}
-        bool hasEvalReply = false;
         uint32_t pendingEvalReqId = 0;
         bool evalReplyOk = false;
         JsonValue evalReplyVal;
-        bool finished = false;
     };
-    static bool waitSessionForUiPacket(const std::shared_ptr<TrampolineSession> &sess, std::string &outJson);
+    static VOID WINAPI trampolineFiberProc(LPVOID param);
 
     static LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK containerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -174,8 +180,9 @@ private:
     HWND webHostHwnd_ = nullptr;
     HWND msgHwnd_ = nullptr;
     HostBridgeCallbacks callbacks_;
-    std::thread worker_;
     DWORD workerTid_ = 0;
+    LPVOID mainFiber_ = nullptr;
+    bool inDrainTasks_ = false;
     std::atomic<bool> running_{false};
     std::atomic<bool> manualHidden_{false};
 
@@ -186,9 +193,8 @@ private:
     std::map<UINT_PTR, PluginTimerWin> timers_;
     uint32_t nextTimerId_ = 1;
 
-    std::mutex sessionMu_;
     std::map<uint32_t, std::shared_ptr<TrampolineSession>> sessions_;
-    std::vector<uint32_t> activeTrampolineStack_; // Accessed only on PluginThread
+    std::vector<uint32_t> activeTrampolineStack_;
     std::atomic<uint32_t> nextCallId_{1};
 };
 

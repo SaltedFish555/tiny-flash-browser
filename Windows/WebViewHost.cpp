@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 #include <winhttp.h>
 #include <cstdio>
+#include <chrono>
 #include <cwctype>
 #include <atomic>
 #include <fstream>
@@ -496,7 +497,7 @@ void WebViewHost::handleNewWindow(ICoreWebView2NewWindowRequestedEventArgs *args
 
 void WebViewHost::evalJSAsync(const std::string &instanceId, const std::string &script,
                               std::function<void(bool, const JsonValue &)> done) {
-    postToUI([this, instanceId, script, done]() {
+    auto runOnUI = [this, instanceId, script, done]() {
         if (!webview_) {
             done(false, JsonValue::makeObject());
             return;
@@ -531,17 +532,49 @@ void WebViewHost::evalJSAsync(const std::string &instanceId, const std::string &
             webview_->ExecuteScript(wrapped.c_str(), cb);
         }
         cb->Release();
-    });
+    };
+
+    if (GetCurrentThreadId() == uiThreadId_) runOnUI();
+    else postToUI(std::move(runOnUI));
+}
+
+static std::string extractHostKey(const std::string &url) {
+    auto p = url.find("://");
+    if (p == std::string::npos) return url;
+    auto s = url.find('/', p + 3);
+    return (s == std::string::npos) ? url.substr(p + 3) : url.substr(p + 3, s - p - 3);
 }
 
 std::string WebViewHost::getCookiesSync(const std::string &url) {
     if (!cookieMgr_) return "";
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    std::string out;
-    postToUI([this, url, &out, ev]() {
-        if (!cookieMgr_) { SetEvent(ev); return; }
+    std::string hostKey = extractHostKey(url);
+    ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(cookieCacheMu_);
+        auto it = cookieCache_.find(hostKey);
+        if (it != cookieCache_.end() && (now - it->second.tsMs) < 2000) {
+            return it->second.value;
+        }
+    }
+
+    struct CookieReq {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::string out;
+    };
+    auto req = std::make_shared<CookieReq>();
+
+    auto startQuery = [this, url, hostKey, req]() {
+        if (!cookieMgr_) {
+            std::lock_guard<std::mutex> lk(req->mu);
+            req->done = true;
+            req->cv.notify_all();
+            return;
+        }
         auto *cb = makeComCb<ICoreWebView2GetCookiesCompletedHandler, HRESULT, ICoreWebView2CookieList *>(
-            [&out, ev](HRESULT hr, ICoreWebView2CookieList *list) -> HRESULT {
+            [this, hostKey, req](HRESULT hr, ICoreWebView2CookieList *list) -> HRESULT {
+                std::string res;
                 if (SUCCEEDED(hr) && list) {
                     UINT count = 0;
                     list->get_Count(&count);
@@ -552,8 +585,8 @@ std::string WebViewHost::getCookiesSync(const std::string &url) {
                             c->get_Name(&n);
                             c->get_Value(&v);
                             if (n && v) {
-                                if (!out.empty()) out += "; ";
-                                out += wideToUtf8(n) + "=" + wideToUtf8(v);
+                                if (!res.empty()) res += "; ";
+                                res += wideToUtf8(n) + "=" + wideToUtf8(v);
                             }
                             if (n) CoTaskMemFree(n);
                             if (v) CoTaskMemFree(v);
@@ -561,19 +594,54 @@ std::string WebViewHost::getCookiesSync(const std::string &url) {
                         }
                     }
                 }
-                SetEvent(ev);
+                {
+                    std::lock_guard<std::mutex> lk(cookieCacheMu_);
+                    cookieCache_[hostKey] = {res, GetTickCount64()};
+                }
+                {
+                    std::lock_guard<std::mutex> lk(req->mu);
+                    req->out = std::move(res);
+                    req->done = true;
+                    req->cv.notify_all();
+                }
                 return S_OK;
             });
         cookieMgr_->GetCookies(utf8ToWide(url).c_str(), cb);
         cb->Release();
-    });
-    WaitForSingleObject(ev, 2000);
-    CloseHandle(ev);
-    return out;
+    };
+
+    if (GetCurrentThreadId() == uiThreadId_) {
+        startQuery();
+        ULONGLONG deadline = GetTickCount64() + 300;
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lk(req->mu);
+                if (req->done) return req->out;
+            }
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if (GetTickCount64() >= deadline) break;
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+        }
+        std::lock_guard<std::mutex> lk(req->mu);
+        return req->out;
+    }
+
+    postToUI(std::move(startQuery));
+    std::unique_lock<std::mutex> lk(req->mu);
+    req->cv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return req->done; });
+    return req->out;
 }
 
 void WebViewHost::setCookieFromHeaderAsync(const std::string &url, const std::string &setCookieHeader) {
     if (!cookieMgr_ || setCookieHeader.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(cookieCacheMu_);
+        cookieCache_.erase(extractHostKey(url));
+    }
     postToUI([this, url, setCookieHeader]() {
         if (!cookieMgr_) return;
         // Parse "name=value; Domain=...; Path=..."

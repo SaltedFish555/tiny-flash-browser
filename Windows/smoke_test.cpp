@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
     std::printf("[PASS] Loaded NPSWF64 DLL and completed NP_GetEntryPoints + NP_Initialize\n");
 
     // --- Test 1: AVM1 SWF ---
-    HANDLE ready1 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool ready1 = false;
     bool ok1 = false;
     JsonValue env1 = JsonValue::makeObject();
     env1.obj["href"] = JsonValue::makeString("http://127.0.0.1:8080/test_page.html");
@@ -91,15 +91,14 @@ int main(int argc, char **argv) {
         "inst_avm1",
         {{"src", "http://127.0.0.1:8080/demo_interactive.swf"}, {"id", "swfAvm1"}, {"name", "swfAvm1"}, {"allowScriptAccess", "always"}},
         "http://127.0.0.1:8080/test_page.html", env1, g1,
-        [&](bool ok) { ok1 = ok; SetEvent(ready1); });
-    WaitForSingleObject(ready1, 5000);
-    CloseHandle(ready1);
+        [&](bool ok) { ok1 = ok; ready1 = true; });
+    for (int i = 0; i < 100 && !ready1; i++) PluginHost::shared().pumpMessages(20);
     if (!ok1) { std::fprintf(stderr, "[FAIL] AVM1 createInstance failed\n"); return 1; }
     std::printf("[PASS] AVM1 NPP_New + HWND NPP_SetWindow succeeded\n");
 
     streamBuf("inst_avm1", "s_avm1", "http://127.0.0.1:8080/demo_interactive.swf", "application/x-shockwave-flash", avm1Swf, false, 0);
 
-    for (int i = 0; i < 60 && !(gotAvm1Boot && gotSampleGetUrl && gotSampleDone); i++) Sleep(50);
+    for (int i = 0; i < 60 && !(gotAvm1Boot && gotSampleGetUrl && gotSampleDone); i++) PluginHost::shared().pumpMessages(50);
     std::printf("[INFO] AVM1 signals: boot=%d sample_geturl=%d sample_done=%d\n",
                 (int)gotAvm1Boot.load(), (int)gotSampleGetUrl.load(), (int)gotSampleDone.load());
     if (!gotAvm1Boot || !gotSampleGetUrl) {
@@ -126,7 +125,7 @@ int main(int argc, char **argv) {
     std::printf("[PASS] JS -> AVM1 GetVariable('swfStatus') == 'running_avm1_v8'\n");
 
     // --- Test 2: AS3 ExternalInterface + Synchronous Trampoline ---
-    HANDLE ready2 = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool ready2 = false;
     bool ok2 = false;
     JsonValue env2 = JsonValue::makeObject();
     env2.obj["href"] = JsonValue::makeString("http://127.0.0.1:8080/test_page.html");
@@ -138,14 +137,13 @@ int main(int argc, char **argv) {
         "inst_as3",
         {{"src", "http://127.0.0.1:8080/demo_as3_ei.swf"}, {"id", "swfAs3"}, {"name", "swfAs3"}, {"allowScriptAccess", "always"}},
         "http://127.0.0.1:8080/test_page.html", env2, g2,
-        [&](bool ok) { ok2 = ok; SetEvent(ready2); });
-    WaitForSingleObject(ready2, 5000);
-    CloseHandle(ready2);
+        [&](bool ok) { ok2 = ok; ready2 = true; });
+    for (int i = 0; i < 100 && !ready2; i++) PluginHost::shared().pumpMessages(20);
     if (!ok2) { std::fprintf(stderr, "[FAIL] AS3 createInstance failed\n"); return 1; }
 
     streamBuf("inst_as3", "s_as3", "http://127.0.0.1:8080/demo_as3_ei.swf", "application/x-shockwave-flash", as3Swf, false, 0);
 
-    for (int i = 0; i < 60 && !(gotFlashToXml && gotAs3Ready); i++) Sleep(50);
+    for (int i = 0; i < 60 && !(gotFlashToXml && gotAs3Ready); i++) PluginHost::shared().pumpMessages(50);
     std::printf("[INFO] AS3 signals: __flash__toXML=%d onAS3Ready=%d\n",
                 (int)gotFlashToXml.load(), (int)gotAs3Ready.load());
     if (!gotFlashToXml || !gotAs3Ready) {

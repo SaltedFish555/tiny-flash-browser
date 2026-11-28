@@ -220,65 +220,8 @@ bool PluginHost::start(const std::wstring &dllPath, HWND ownerMainHwnd, HWND web
     ownerMainHwnd_ = ownerMainHwnd;
     webHostHwnd_ = webHostHwnd;
     callbacks_ = callbacks;
-
-    HANDLE readyEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    bool initOk = false;
-    std::string initErr;
-
-    worker_ = std::thread(&PluginHost::pluginThreadMain, this, dllPath, readyEv, &initOk, &initErr);
-    WaitForSingleObject(readyEv, 15000);
-    CloseHandle(readyEv);
-
-    if (!initOk) {
-        if (worker_.joinable()) worker_.join();
-        errOut = initErr.empty() ? "Failed to initialize Flash NPAPI plugin" : initErr;
-        return false;
-    }
-    return true;
-}
-
-void PluginHost::stop() {
-    if (!running_.load()) return;
-    postTask([this]() {
-        destroyAllInstances();
-        PostQuitMessage(0);
-    });
-    if (worker_.joinable()) worker_.join();
-}
-
-LRESULT CALLBACK PluginHost::msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_TFB_DRAIN_TASKS) {
-        PluginHost::shared().drainTasks();
-        return 0;
-    }
-    if (msg == WM_TIMER) {
-        auto &self = PluginHost::shared();
-        auto it = self.timers_.find((UINT_PTR)wp);
-        if (it != self.timers_.end()) {
-            auto t = it->second;
-            if (!t.repeat) {
-                KillTimer(hwnd, (UINT_PTR)wp);
-                self.timers_.erase(it);
-            }
-            auto *inst = instFromNPP(t.npp);
-            if (inst && !inst->destroyed && t.callback) {
-                t.callback(t.npp, t.timerId);
-            }
-        }
-        return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-LRESULT CALLBACK PluginHost::containerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_ERASEBKGND) return 1;
-    if (msg == WM_MOUSEACTIVATE) return MA_ACTIVATE;
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void PluginHost::pluginThreadMain(std::wstring dllPath, HANDLE readyEvent, bool *initOk, std::string *initErr) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     workerTid_ = GetCurrentThreadId();
+    mainFiber_ = IsThreadAFiber() ? GetCurrentFiber() : ConvertThreadToFiber(nullptr);
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     WNDCLASSEXW mc{};
@@ -302,24 +245,20 @@ void PluginHost::pluginThreadMain(std::wstring dllPath, HANDLE readyEvent, bool 
 
     dll_ = LoadLibraryW(dllPath.c_str());
     if (!dll_) {
-        *initErr = "LoadLibrary failed (" + std::to_string(GetLastError()) + "): " + wideToUtf8(dllPath);
-        *initOk = false;
-        SetEvent(readyEvent);
-        CoUninitialize();
-        return;
+        errOut = "LoadLibrary failed (" + std::to_string(GetLastError()) + "): " + wideToUtf8(dllPath);
+        if (msgHwnd_) { DestroyWindow(msgHwnd_); msgHwnd_ = nullptr; }
+        return false;
     }
 
     auto fnInit = (NP_InitializeFunc)GetProcAddress(dll_, "NP_Initialize");
     auto fnGetEP = (NP_GetEntryPointsFunc)GetProcAddress(dll_, "NP_GetEntryPoints");
     fnShutdown_ = (NP_ShutdownFunc)GetProcAddress(dll_, "NP_Shutdown");
     if (!fnInit || !fnGetEP) {
-        *initErr = "DLL does not export NP_Initialize / NP_GetEntryPoints";
+        errOut = "DLL does not export NP_Initialize / NP_GetEntryPoints";
         FreeLibrary(dll_);
         dll_ = nullptr;
-        *initOk = false;
-        SetEvent(readyEvent);
-        CoUninitialize();
-        return;
+        if (msgHwnd_) { DestroyWindow(msgHwnd_); msgHwnd_ = nullptr; }
+        return false;
     }
 
     std::memset(&browserFuncs_, 0, sizeof(browserFuncs_));
@@ -370,30 +309,76 @@ void PluginHost::pluginThreadMain(std::wstring dllPath, HANDLE readyEvent, bool 
     NPError e1 = fnGetEP(&pluginFuncs_);
     NPError e2 = fnInit(&browserFuncs_);
     if (e1 != NPERR_NO_ERROR || e2 != NPERR_NO_ERROR) {
-        *initErr = "NP_GetEntryPoints=" + std::to_string(e1) + " NP_Initialize=" + std::to_string(e2);
+        errOut = "NP_GetEntryPoints=" + std::to_string(e1) + " NP_Initialize=" + std::to_string(e2);
         FreeLibrary(dll_);
         dll_ = nullptr;
-        *initOk = false;
-        SetEvent(readyEvent);
-        CoUninitialize();
-        return;
+        if (msgHwnd_) { DestroyWindow(msgHwnd_); msgHwnd_ = nullptr; }
+        return false;
     }
 
     running_.store(true);
-    *initOk = true;
-    SetEvent(readyEvent);
+    return true;
+}
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+void PluginHost::stop() {
+    if (!running_.load()) return;
+    running_.store(false);
+    for (auto &kv : sessions_) {
+        if (kv.second && kv.second->callFiber) {
+            DeleteFiber(kv.second->callFiber);
+            kv.second->callFiber = nullptr;
+        }
     }
-
+    sessions_.clear();
+    activeTrampolineStack_.clear();
+    destroyAllInstances();
     if (fnShutdown_) fnShutdown_();
     if (msgHwnd_) { DestroyWindow(msgHwnd_); msgHwnd_ = nullptr; }
     if (dll_) { FreeLibrary(dll_); dll_ = nullptr; }
-    running_.store(false);
-    CoUninitialize();
+}
+
+void PluginHost::pumpMessages(DWORD maxMs) {
+    ULONGLONG deadline = GetTickCount64() + maxMs;
+    while (true) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        DWORD rem = (DWORD)std::min<ULONGLONG>(15, deadline - now);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, rem, QS_ALLINPUT);
+    }
+}
+
+LRESULT CALLBACK PluginHost::msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TFB_DRAIN_TASKS) {
+        PluginHost::shared().drainTasks();
+        return 0;
+    }
+    if (msg == WM_TIMER) {
+        auto &self = PluginHost::shared();
+        auto it = self.timers_.find((UINT_PTR)wp);
+        if (it != self.timers_.end()) {
+            auto t = it->second;
+            if (!t.repeat) {
+                KillTimer(hwnd, (UINT_PTR)wp);
+                self.timers_.erase(it);
+            }
+            auto *inst = instFromNPP(t.npp);
+            if (inst && !inst->destroyed && t.callback) {
+                t.callback(t.npp, t.timerId);
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT CALLBACK PluginHost::containerWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void PluginHost::postTask(std::function<void()> fn) {
@@ -406,6 +391,8 @@ void PluginHost::postTask(std::function<void()> fn) {
 }
 
 void PluginHost::drainTasks() {
+    if (inDrainTasks_) return;
+    inDrainTasks_ = true;
     while (true) {
         std::vector<std::function<void()>> batch;
         {
@@ -415,6 +402,7 @@ void PluginHost::drainTasks() {
         }
         for (auto &fn : batch) fn();
     }
+    inDrainTasks_ = false;
 }
 
 #pragma mark - Instance Lifecycle & Win32 Geometry
@@ -500,7 +488,10 @@ void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
         bool show = mainVisible && !manualHidden_.load() && inst->geom.visible &&
                     inst->geom.visWidth > 0 && inst->geom.visHeight > 0;
         if (!show) {
-            ShowWindow(inst->containerHwnd, SW_HIDE);
+            if (inst->isShown) {
+                ShowWindow(inst->containerHwnd, SW_HIDE);
+                inst->isShown = false;
+            }
         } else {
             POINT origin{0, 0};
             ClientToScreen(webHostHwnd_, &origin);
@@ -511,28 +502,48 @@ void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
             int offX = (int)std::llround((inst->geom.visX - inst->geom.x) * dpr);
             int offY = (int)std::llround((inst->geom.visY - inst->geom.y) * dpr);
 
-            SetWindowPos(inst->containerHwnd, HWND_TOP, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            SetWindowPos(inst->pluginHwnd, nullptr, -offX, -offY, fullW, fullH, SWP_NOZORDER | SWP_NOACTIVATE);
+            // Never touch Z-order (SWP_NOZORDER | SWP_NOOWNERZORDER): same-thread owned WS_POPUP
+            // is automatically kept strictly above ownerMainHwnd_ and below other foreground apps.
+            SetWindowPos(inst->containerHwnd, nullptr, vx, vy, vw, vh,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            SetWindowPos(inst->pluginHwnd, nullptr, -offX, -offY, fullW, fullH,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            if (!inst->isShown) {
+                ShowWindow(inst->containerHwnd, SW_SHOWNOACTIVATE);
+                inst->isShown = true;
+            }
         }
     } else {
         SetWindowPos(inst->pluginHwnd, nullptr, 0, 0, fullW, fullH, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 
-    std::memset(&inst->npWindow, 0, sizeof(inst->npWindow));
-    inst->npWindow.window = (void *)inst->pluginHwnd;
-    inst->npWindow.x = 0;
-    inst->npWindow.y = 0;
-    inst->npWindow.width = (uint32_t)fullW;
-    inst->npWindow.height = (uint32_t)fullH;
-    inst->npWindow.clipRect = {0, 0, (uint16_t)std::min(65535, fullH), (uint16_t)std::min(65535, fullW)};
-    inst->npWindow.type = NPWindowTypeWindow;
+    if (!inst->didSetWindow || inst->lastNpW != fullW || inst->lastNpH != fullH) {
+        std::memset(&inst->npWindow, 0, sizeof(inst->npWindow));
+        inst->npWindow.window = (void *)inst->pluginHwnd;
+        inst->npWindow.x = 0;
+        inst->npWindow.y = 0;
+        inst->npWindow.width = (uint32_t)fullW;
+        inst->npWindow.height = (uint32_t)fullH;
+        inst->npWindow.clipRect = {0, 0, (uint16_t)std::min(65535, fullH), (uint16_t)std::min(65535, fullW)};
+        inst->npWindow.type = NPWindowTypeWindow;
 
-    if (pluginFuncs_.setwindow) {
-        pluginFuncs_.setwindow(&inst->npp, &inst->npWindow);
+        if (pluginFuncs_.setwindow) {
+            pluginFuncs_.setwindow(&inst->npp, &inst->npWindow);
+        }
+        inst->didSetWindow = true;
+        inst->lastNpW = fullW;
+        inst->lastNpH = fullH;
     }
 }
 
 void PluginHost::updateGeometry(const std::string &instanceId, const FlashGeom &geom) {
+    if (GetCurrentThreadId() == workerTid_) {
+        auto it = instances_.find(instanceId);
+        if (it == instances_.end()) return;
+        it->second->geom = geom;
+        applyGeometryOnThread(it->second);
+        return;
+    }
     postTask([this, instanceId, geom]() {
         auto it = instances_.find(instanceId);
         if (it == instances_.end()) return;
@@ -547,6 +558,11 @@ void PluginHost::setManualHidden(bool hidden) {
 }
 
 void PluginHost::syncAllWindowPositions() {
+    if (!running_.load()) return;
+    if (GetCurrentThreadId() == workerTid_) {
+        for (auto &kv : instances_) applyGeometryOnThread(kv.second);
+        return;
+    }
     postTask([this]() {
         for (auto &kv : instances_) applyGeometryOnThread(kv.second);
     });
@@ -809,16 +825,12 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
     if (outResult) VOID_TO_NPVARIANT(*outResult);
     if (!inst || inst->destroyed) return false;
 
-    if (!activeTrampolineStack_.empty()) {
-        // Bounce synchronously back through WebView2's prompt trampoline (zero deadlock!)
+    if (!activeTrampolineStack_.empty() && mainFiber_) {
+        // Yield current call fiber directly back to WebView2's ScriptDialogOpening (zero deadlock!)
         uint32_t callId = activeTrampolineStack_.back();
-        std::shared_ptr<TrampolineSession> sess;
-        {
-            std::lock_guard<std::mutex> lk(sessionMu_);
-            auto it = sessions_.find(callId);
-            if (it != sessions_.end()) sess = it->second;
-        }
-        if (!sess) return false;
+        auto it = sessions_.find(callId);
+        if (it == sessions_.end()) return false;
+        auto sess = it->second;
 
         uint32_t evalReqId = nextCallId_.fetch_add(1);
         JsonValue pkt = JsonValue::makeObject();
@@ -826,49 +838,46 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
         pkt.obj["callId"] = JsonValue::makeNumber((double)callId);
         pkt.obj["evalReqId"] = JsonValue::makeNumber((double)evalReqId);
 
-        {
-            std::lock_guard<std::mutex> lk(sess->mu);
-            sess->pendingEvalReqId = evalReqId;
-            sess->hasEvalReply = false;
-            sess->uiPacketJson = pkt.dump();
-            sess->hasUiPacket = true;
-            sess->cv.notify_all();
-        }
+        sess->pendingEvalReqId = evalReqId;
+        sess->evalReplyOk = false;
+        sess->uiPacketJson = pkt.dump();
 
-        std::unique_lock<std::mutex> lk(sess->mu);
-        bool got = sess->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return sess->hasEvalReply || sess->finished; });
-        if (!got || !sess->evalReplyOk) return false;
+        SwitchToFiber(mainFiber_);
+
+        if (!sess->evalReplyOk) return false;
         if (outResult) NPRuntimeWin::decodeVariant(sess->evalReplyVal, outResult);
         return true;
     }
 
     if (!callbacks_.onEvalJS) return false;
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    bool ok = false;
-    JsonValue resVal;
-    callbacks_.onEvalJS(inst->instanceId, script, [&](bool rOk, const JsonValue &rVal) {
-        ok = rOk;
-        resVal = rVal;
-        SetEvent(ev);
+    struct EvalState {
+        bool done = false;
+        bool ok = false;
+        JsonValue val;
+    };
+    auto st = std::make_shared<EvalState>();
+    callbacks_.onEvalJS(inst->instanceId, script, [st](bool rOk, const JsonValue &rVal) {
+        st->ok = rOk;
+        st->val = rVal;
+        st->done = true;
     });
 
-    // Pump incoming sendmessages while waiting so Windows HWND messaging never deadlocks
-    ULONGLONG deadline = GetTickCount64() + 5000;
-    while (true) {
-        ULONGLONG now = GetTickCount64();
-        DWORD rem = (now < deadline) ? (DWORD)(deadline - now) : 0;
-        DWORD w = MsgWaitForMultipleObjects(1, &ev, FALSE, rem, QS_SENDMESSAGE);
-        if (w == WAIT_OBJECT_0) break;
-        if (w == WAIT_OBJECT_0 + 1) {
-            MSG m;
-            PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
-            continue;
+    ULONGLONG deadline = GetTickCount64() + 3000;
+    while (!st->done) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+            if (st->done) break;
         }
-        break;
+        if (st->done) break;
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        DWORD rem = (DWORD)std::min<ULONGLONG>(15, deadline - now);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, rem, QS_ALLINPUT);
     }
-    CloseHandle(ev);
-    if (ok && outResult) NPRuntimeWin::decodeVariant(resVal, outResult);
-    return ok;
+    if (st->done && st->ok && outResult) NPRuntimeWin::decodeVariant(st->val, outResult);
+    return st->done && st->ok;
 }
 
 bool PluginHost::hostGetProperty(PluginInstanceWin *inst, const std::string &expr, const std::string &prop, NPVariant *result) {
@@ -928,147 +937,101 @@ bool PluginHost::hostInvoke(PluginInstanceWin *inst, const std::string &expr, co
     return evaluateJS(inst, script, result);
 }
 
-bool PluginHost::waitSessionForUiPacket(const std::shared_ptr<PluginHost::TrampolineSession> &sess, std::string &outJson) {
-    ULONGLONG deadline = GetTickCount64() + 5000;
-    while (GetTickCount64() < deadline) {
-        {
-            std::unique_lock<std::mutex> lk(sess->mu);
-            if (sess->hasUiPacket) {
-                outJson = sess->uiPacketJson;
-                sess->hasUiPacket = false;
-                return true;
-            }
-            if (sess->finished) return false;
-            sess->cv.wait_for(lk, std::chrono::milliseconds(15));
-            if (sess->hasUiPacket) {
-                outJson = sess->uiPacketJson;
-                sess->hasUiPacket = false;
-                return true;
-            }
-        }
-        // Pump cross-thread SendMessages on UI thread to avoid STA deadlock
-        MSG m;
-        PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
-    }
-    return false;
-}
-
 bool PluginHost::hasFlashMethod(const std::string &instanceId, const std::string &name) {
     if (!running_.load()) return false;
-    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    auto it = instances_.find(instanceId);
+    if (it == instances_.end() || it->second->destroyed || !pluginFuncs_.getvalue) return false;
+    NPObject *pluginObj = nullptr;
+    pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
     bool has = false;
-    postTask([this, instanceId, name, &has, ev]() {
-        auto it = instances_.find(instanceId);
-        if (it != instances_.end() && !it->second->destroyed && pluginFuncs_.getvalue) {
-            NPObject *pluginObj = nullptr;
-            pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
-            if (pluginObj && pluginObj->_class && pluginObj->_class->hasMethod) {
-                has = pluginObj->_class->hasMethod(pluginObj, NPRuntimeWin::getStringIdent(name.c_str()));
-            }
-            if (pluginObj) NPRuntimeWin::releaseObject(pluginObj);
-        }
-        SetEvent(ev);
-    });
-    ULONGLONG deadline = GetTickCount64() + 1000;
-    while (GetTickCount64() < deadline) {
-        DWORD w = MsgWaitForMultipleObjects(1, &ev, FALSE, 25, QS_SENDMESSAGE);
-        if (w == WAIT_OBJECT_0) break;
-        if (w == WAIT_OBJECT_0 + 1) { MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE); }
+    if (pluginObj && pluginObj->_class && pluginObj->_class->hasMethod) {
+        has = pluginObj->_class->hasMethod(pluginObj, NPRuntimeWin::getStringIdent(name.c_str()));
     }
-    CloseHandle(ev);
+    if (pluginObj) NPRuntimeWin::releaseObject(pluginObj);
     return has;
 }
 
+VOID WINAPI PluginHost::trampolineFiberProc(LPVOID param) {
+    auto *sess = static_cast<TrampolineSession *>(param);
+    PluginHost *self = sess->host;
+
+    JsonValue reply = JsonValue::makeObject();
+    reply.obj["done"] = JsonValue::makeBool(true);
+    reply.obj["ok"] = JsonValue::makeBool(false);
+    reply.obj["result"] = JsonValue::makeObject();
+    reply.obj["result"].obj["t"] = JsonValue::makeString("void");
+
+    auto it = self->instances_.find(sess->instanceId);
+    if (it != self->instances_.end() && !it->second->destroyed && self->pluginFuncs_.getvalue) {
+        NPObject *pluginObj = nullptr;
+        self->pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
+        if (pluginObj && pluginObj->_class && pluginObj->_class->invoke) {
+            uint32_t argc = (sess->argsArr.type == JsonValue::Array) ? (uint32_t)sess->argsArr.arr.size() : 0;
+            std::vector<NPVariant> npArgs(argc);
+            for (uint32_t i = 0; i < argc; i++) NPRuntimeWin::decodeVariant(sess->argsArr.arr[i], &npArgs[i]);
+
+            NPVariant ret{};
+            VOID_TO_NPVARIANT(ret);
+            bool ok = pluginObj->_class->invoke(pluginObj, NPRuntimeWin::getStringIdent(sess->method.c_str()),
+                                                argc ? npArgs.data() : nullptr, argc, &ret);
+
+            reply.obj["ok"] = JsonValue::makeBool(ok);
+            reply.obj["result"] = NPRuntimeWin::encodeVariant(&ret);
+            NPRuntimeWin::releaseVariantValue(&ret);
+            for (auto &a : npArgs) NPRuntimeWin::releaseVariantValue(&a);
+        }
+        if (pluginObj) NPRuntimeWin::releaseObject(pluginObj);
+    }
+
+    sess->uiPacketJson = reply.dump();
+    sess->finished = true;
+    SwitchToFiber(self->mainFiber_);
+}
+
 std::string PluginHost::beginFlashInvoke(const std::string &instanceId, const std::string &method, const JsonValue &argsArr) {
-    if (!running_.load()) return "{\"ok\":false}";
+    if (!running_.load() || !mainFiber_) return "{\"ok\":false}";
     uint32_t callId = nextCallId_.fetch_add(1);
     auto sess = std::make_shared<TrampolineSession>();
     sess->callId = callId;
-    {
-        std::lock_guard<std::mutex> lk(sessionMu_);
-        sessions_[callId] = sess;
-    }
+    sess->host = this;
+    sess->instanceId = instanceId;
+    sess->method = method;
+    sess->argsArr = argsArr;
+    sess->callFiber = CreateFiber(0, &PluginHost::trampolineFiberProc, sess.get());
+    if (!sess->callFiber) return "{\"ok\":false,\"error\":\"fiber\"}";
+    sessions_[callId] = sess;
 
-    postTask([this, callId, sess, instanceId, method, argsArr]() {
-        JsonValue reply = JsonValue::makeObject();
-        reply.obj["done"] = JsonValue::makeBool(true);
-        reply.obj["ok"] = JsonValue::makeBool(false);
-        reply.obj["result"] = JsonValue::makeObject();
-        reply.obj["result"].obj["t"] = JsonValue::makeString("void");
+    activeTrampolineStack_.push_back(callId);
+    SwitchToFiber(sess->callFiber);
+    activeTrampolineStack_.pop_back();
 
-        auto it = instances_.find(instanceId);
-        if (it != instances_.end() && !it->second->destroyed && pluginFuncs_.getvalue) {
-            NPObject *pluginObj = nullptr;
-            pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
-            if (pluginObj && pluginObj->_class && pluginObj->_class->invoke) {
-                uint32_t argc = (argsArr.type == JsonValue::Array) ? (uint32_t)argsArr.arr.size() : 0;
-                std::vector<NPVariant> npArgs(argc);
-                for (uint32_t i = 0; i < argc; i++) NPRuntimeWin::decodeVariant(argsArr.arr[i], &npArgs[i]);
-
-                NPVariant ret{};
-                VOID_TO_NPVARIANT(ret);
-                activeTrampolineStack_.push_back(callId);
-                bool ok = pluginObj->_class->invoke(pluginObj, NPRuntimeWin::getStringIdent(method.c_str()),
-                                                    argc ? npArgs.data() : nullptr, argc, &ret);
-                activeTrampolineStack_.pop_back();
-
-                reply.obj["ok"] = JsonValue::makeBool(ok);
-                reply.obj["result"] = NPRuntimeWin::encodeVariant(&ret);
-                NPRuntimeWin::releaseVariantValue(&ret);
-                for (auto &a : npArgs) NPRuntimeWin::releaseVariantValue(&a);
-            }
-            if (pluginObj) NPRuntimeWin::releaseObject(pluginObj);
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(sess->mu);
-            sess->uiPacketJson = reply.dump();
-            sess->hasUiPacket = true;
-            sess->finished = true;
-            sess->cv.notify_all();
-        }
-    });
-
-    std::string packet;
-    if (!waitSessionForUiPacket(sess, packet)) {
-        std::lock_guard<std::mutex> lk(sessionMu_);
-        sessions_.erase(callId);
-        return "{\"ok\":false,\"error\":\"timeout\"}";
-    }
+    std::string packet = sess->uiPacketJson;
     if (sess->finished) {
-        std::lock_guard<std::mutex> lk(sessionMu_);
+        DeleteFiber(sess->callFiber);
+        sess->callFiber = nullptr;
         sessions_.erase(callId);
     }
     return packet;
 }
 
 std::string PluginHost::continueTrampoline(uint32_t callId, uint32_t evalReqId, bool evalOk, const JsonValue &evalResult) {
-    std::shared_ptr<TrampolineSession> sess;
-    {
-        std::lock_guard<std::mutex> lk(sessionMu_);
-        auto it = sessions_.find(callId);
-        if (it != sessions_.end()) sess = it->second;
-    }
-    if (!sess) return "{\"ok\":false}";
+    auto it = sessions_.find(callId);
+    if (it == sessions_.end() || !it->second->callFiber) return "{\"ok\":false}";
+    auto sess = it->second;
 
-    {
-        std::lock_guard<std::mutex> lk(sess->mu);
-        if (sess->pendingEvalReqId == evalReqId) {
-            sess->evalReplyOk = evalOk;
-            sess->evalReplyVal = evalResult;
-            sess->hasEvalReply = true;
-            sess->cv.notify_all();
-        }
+    if (sess->pendingEvalReqId == evalReqId) {
+        sess->evalReplyOk = evalOk;
+        sess->evalReplyVal = evalResult;
     }
 
-    std::string packet;
-    if (!waitSessionForUiPacket(sess, packet)) {
-        std::lock_guard<std::mutex> lk(sessionMu_);
-        sessions_.erase(callId);
-        return "{\"ok\":false,\"error\":\"timeout\"}";
-    }
+    activeTrampolineStack_.push_back(callId);
+    SwitchToFiber(sess->callFiber);
+    activeTrampolineStack_.pop_back();
+
+    std::string packet = sess->uiPacketJson;
     if (sess->finished) {
-        std::lock_guard<std::mutex> lk(sessionMu_);
+        DeleteFiber(sess->callFiber);
+        sess->callFiber = nullptr;
         sessions_.erase(callId);
     }
     return packet;

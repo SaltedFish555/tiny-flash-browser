@@ -117,12 +117,10 @@ static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_SIZE:
             layoutChildren();
-            PluginHost::shared().syncAllWindowPositions();
             return 0;
         case WM_MOVE:
         case WM_SHOWWINDOW:
-        case WM_ACTIVATE:
-        case WM_WINDOWPOSCHANGED:
+        case WM_EXITSIZEMOVE:
             PluginHost::shared().syncAllWindowPositions();
             break;
         case WM_COMMAND: {
@@ -219,7 +217,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     gApp.mainHwnd = CreateWindowExW(0, L"TinyFlashMainWindow",
                                     L"Tiny Flash Browser (Windows WebView2 + Native NPAPI)",
-                                    WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 800,
+                                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 800,
                                     nullptr, nullptr, hInst, nullptr);
 
     HFONT uiFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
