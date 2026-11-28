@@ -41,7 +41,7 @@ struct PluginTimerWin {
     uint32_t timerId = 0;
     bool repeat = false;
     void (*callback)(NPP, uint32_t) = nullptr;
-    NPP npp = nullptr;
+    std::string instanceId;
 };
 
 struct PluginInstanceWin {
@@ -56,7 +56,10 @@ struct PluginInstanceWin {
     HWND pluginHwnd = nullptr;
     NPObject *windowObj = nullptr;
     NPObject *elementObj = nullptr;
+    std::vector<NPObject *> hostProxies;
     bool destroyed = false;
+    bool pendingDestroy = false;
+    int pinCount = 0;
     bool headless = false;
     bool didSetWindow = false;
     bool isShown = false;
@@ -147,10 +150,25 @@ public:
     static ULONGLONG getTraceStageMs();
     void dumpDebugState();
 
+    // RAII guard for nested PeekMessage loops (evaluateJS / getCookiesSync) so NPAPI tasks &
+    // instance destruction never re-enter or free an instance while NPSWF64.dll is on the stack.
+    class ScopedNestedPump {
+    public:
+        explicit ScopedNestedPump(PluginHost &host, PluginInstanceWin *inst = nullptr);
+        ~ScopedNestedPump();
+        ScopedNestedPump(const ScopedNestedPump &) = delete;
+        ScopedNestedPump &operator=(const ScopedNestedPump &) = delete;
+    private:
+        PluginHost &host_;
+        PluginInstanceWin *inst_;
+    };
+    bool isInNestedPump() const { return nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty(); }
+
 private:
     PluginHost() = default;
     void postTask(std::function<void()> fn);
     void drainTasks();
+    void scheduleDeferredDrainIfReady();
     void applyGeometryOnThread(PluginInstanceWin *inst);
     void destroyInstanceOnThread(const std::string &instanceId);
     void deliverURLNotifyOnThread(PluginInstanceWin *inst, uint64_t notifyId, const std::string &url, NPReason reason);
@@ -187,6 +205,8 @@ private:
     DWORD workerTid_ = 0;
     LPVOID mainFiber_ = nullptr;
     bool inDrainTasks_ = false;
+    int nestedPumpDepth_ = 0;
+    bool deferredDrain_ = false;
     std::atomic<bool> running_{false};
     std::atomic<bool> manualHidden_{false};
 

@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -34,6 +35,29 @@ inline DWORD pidOf(HWND h) {
     DWORD pid = 0;
     if (h) GetWindowThreadProcessId(h, &pid);
     return pid;
+}
+
+inline LONG WINAPI unhandledExceptionHandler(EXCEPTION_POINTERS *ep) {
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void *addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    HMODULE mod = nullptr;
+    wchar_t modPath[MAX_PATH]{};
+    uintptr_t offset = 0;
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCWSTR)addr, &mod) && mod) {
+        GetModuleFileNameW(mod, modPath, MAX_PATH);
+        offset = (uintptr_t)addr - (uintptr_t)mod;
+    }
+    std::fprintf(stderr, "[CRASH] code=0x%08lX addr=%p mod=%s+0x%llX stage=%s\n",
+                 (unsigned long)code, addr, wideToUtf8(modPath).c_str(),
+                 (unsigned long long)offset, PluginHost::getTraceStage());
+    std::fflush(stderr);
+    Sleep(150);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+inline void installCrashHandler() {
+    SetUnhandledExceptionFilter(unhandledExceptionHandler);
 }
 
 // Redirect CRT stderr into a pipe; a reader thread copies it to the console AND the log file.

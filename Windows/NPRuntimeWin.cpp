@@ -1,5 +1,6 @@
 #include "NPRuntimeWin.h"
 #include "PluginHost.h"
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
@@ -177,6 +178,11 @@ struct HostProxyObj {
 static NPObject *hp_alloc(NPP, NPClass *) { return (NPObject *)std::calloc(1, sizeof(HostProxyObj)); }
 static void hp_dealloc(NPObject *o) {
     auto *h = reinterpret_cast<HostProxyObj *>(o);
+    if (h->inst) {
+        auto &v = h->inst->hostProxies;
+        v.erase(std::remove(v.begin(), v.end(), o), v.end());
+        h->inst = nullptr;
+    }
     if (h->jsExpr) std::free(h->jsExpr);
     std::free(h);
 }
@@ -186,14 +192,14 @@ static bool hp_hasProp(NPObject *, NPIdentifier) { return true; }
 static bool hp_getProp(NPObject *o, NPIdentifier name, NPVariant *result) {
     if (result) VOID_TO_NPVARIANT(*result);
     auto *h = reinterpret_cast<HostProxyObj *>(o);
-    if (!h->inst || h->inst->destroyed) return false;
+    if (!h->inst || h->inst->destroyed || h->inst->pendingDestroy) return false;
     return PluginHost::shared().hostGetProperty(h->inst, h->jsExpr ? h->jsExpr : "window",
                                                 NPRuntimeWin::identToString(name), result);
 }
 
 static bool hp_setProp(NPObject *o, NPIdentifier name, const NPVariant *val) {
     auto *h = reinterpret_cast<HostProxyObj *>(o);
-    if (!h->inst || h->inst->destroyed) return false;
+    if (!h->inst || h->inst->destroyed || h->inst->pendingDestroy) return false;
     return PluginHost::shared().hostSetProperty(h->inst, h->jsExpr ? h->jsExpr : "window",
                                                 NPRuntimeWin::identToString(name), val);
 }
@@ -201,7 +207,7 @@ static bool hp_setProp(NPObject *o, NPIdentifier name, const NPVariant *val) {
 static bool hp_invoke(NPObject *o, NPIdentifier name, const NPVariant *args, uint32_t argc, NPVariant *result) {
     if (result) VOID_TO_NPVARIANT(*result);
     auto *h = reinterpret_cast<HostProxyObj *>(o);
-    if (!h->inst || h->inst->destroyed) return false;
+    if (!h->inst || h->inst->destroyed || h->inst->pendingDestroy) return false;
     return PluginHost::shared().hostInvoke(h->inst, h->jsExpr ? h->jsExpr : "window",
                                            NPRuntimeWin::identToString(name), args, argc, result);
 }
@@ -223,6 +229,7 @@ NPObject *NPRuntimeWin::createHostProxy(PluginInstanceWin *inst, const std::stri
     obj->inst = inst;
     obj->jsExpr = (char *)std::malloc(jsExpr.size() + 1);
     std::memcpy(obj->jsExpr, jsExpr.c_str(), jsExpr.size() + 1);
+    if (inst) inst->hostProxies.push_back(&obj->header);
     return &obj->header;
 }
 

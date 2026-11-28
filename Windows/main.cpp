@@ -159,6 +159,12 @@ static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_CLOSE:
+            if (PluginHost::shared().isInNestedPump()) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                return 0;
+            }
+            break;
         case WM_DESTROY:
             PluginHost::shared().stop();
             gApp.webView.reset();
@@ -212,6 +218,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         GetCurrentDirectoryW(MAX_PATH, cwd);
         std::fprintf(stderr, "[TFB] Debug log file: %s\\tfb_debug_log.txt\n", wideToUtf8(cwd).c_str());
     }
+    diag::installCrashHandler();
     std::fprintf(stderr, "[TFB] TinyFlashBrowser starting...%s\n", noFlash ? " (--no-flash: plugin disabled)" : "");
 
     // Other running instances share our WebView2 browser process; if one of them is hung, Windows'

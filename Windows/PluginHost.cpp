@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 
 namespace tfb {
 
@@ -379,9 +380,39 @@ void PluginHost::pumpMessages(DWORD maxMs) {
     }
 }
 
+PluginHost::ScopedNestedPump::ScopedNestedPump(PluginHost &host, PluginInstanceWin *inst)
+    : host_(host), inst_(inst) {
+    host_.nestedPumpDepth_++;
+    if (inst_) inst_->pinCount++;
+}
+
+PluginHost::ScopedNestedPump::~ScopedNestedPump() {
+    if (inst_ && inst_->pinCount > 0) inst_->pinCount--;
+    if (host_.nestedPumpDepth_ > 0) host_.nestedPumpDepth_--;
+    host_.scheduleDeferredDrainIfReady();
+}
+
+void PluginHost::scheduleDeferredDrainIfReady() {
+    if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty() || !msgHwnd_) return;
+    bool needDrain = deferredDrain_;
+    if (!needDrain) {
+        std::lock_guard<std::mutex> lk(taskMu_);
+        needDrain = !taskQueue_.empty();
+    }
+    if (needDrain) {
+        deferredDrain_ = false;
+        PostMessageW(msgHwnd_, WM_TFB_DRAIN_TASKS, 0, 0);
+    }
+}
+
 LRESULT CALLBACK PluginHost::msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TFB_DRAIN_TASKS) {
-        PluginHost::shared().drainTasks();
+        auto &self = PluginHost::shared();
+        if (self.nestedPumpDepth_ > 0 || !self.activeTrampolineStack_.empty()) {
+            self.deferredDrain_ = true;
+            return 0;
+        }
+        self.drainTasks();
         return 0;
     }
     if (msg == WM_TIMER) {
@@ -389,13 +420,29 @@ LRESULT CALLBACK PluginHost::msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         auto it = self.timers_.find((UINT_PTR)wp);
         if (it != self.timers_.end()) {
             auto t = it->second;
+            if (self.nestedPumpDepth_ > 0 || !self.activeTrampolineStack_.empty()) {
+                if (!t.repeat) {
+                    KillTimer(hwnd, (UINT_PTR)wp);
+                    self.timers_.erase(it);
+                    std::string instId = t.instanceId;
+                    auto cb = t.callback;
+                    uint32_t tid = t.timerId;
+                    self.postTask([&self, instId, cb, tid]() {
+                        auto iit = self.instances_.find(instId);
+                        if (iit != self.instances_.end() && !iit->second->destroyed && !iit->second->pendingDestroy && cb) {
+                            cb(&iit->second->npp, tid);
+                        }
+                    });
+                }
+                return 0;
+            }
             if (!t.repeat) {
                 KillTimer(hwnd, (UINT_PTR)wp);
                 self.timers_.erase(it);
             }
-            auto *inst = instFromNPP(t.npp);
-            if (inst && !inst->destroyed && t.callback) {
-                t.callback(t.npp, t.timerId);
+            auto iit = self.instances_.find(t.instanceId);
+            if (iit != self.instances_.end() && !iit->second->destroyed && !iit->second->pendingDestroy && t.callback) {
+                t.callback(&iit->second->npp, t.timerId);
             }
         }
         return 0;
@@ -414,20 +461,42 @@ void PluginHost::postTask(std::function<void()> fn) {
         std::lock_guard<std::mutex> lk(taskMu_);
         taskQueue_.push_back(std::move(fn));
     }
-    if (msgHwnd_) PostMessageW(msgHwnd_, WM_TFB_DRAIN_TASKS, 0, 0);
+    if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty()) {
+        deferredDrain_ = true;
+    } else if (msgHwnd_) {
+        PostMessageW(msgHwnd_, WM_TFB_DRAIN_TASKS, 0, 0);
+    }
 }
 
 void PluginHost::drainTasks() {
     if (inDrainTasks_) return;
+    if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty()) {
+        deferredDrain_ = true;
+        return;
+    }
     inDrainTasks_ = true;
     while (true) {
+        if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty()) {
+            deferredDrain_ = true;
+            break;
+        }
         std::vector<std::function<void()>> batch;
         {
             std::lock_guard<std::mutex> lk(taskMu_);
             if (taskQueue_.empty()) break;
             batch.swap(taskQueue_);
         }
-        for (auto &fn : batch) fn();
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty()) {
+                std::lock_guard<std::mutex> lk(taskMu_);
+                taskQueue_.insert(taskQueue_.begin(),
+                                  std::make_move_iterator(batch.begin() + i),
+                                  std::make_move_iterator(batch.end()));
+                deferredDrain_ = true;
+                break;
+            }
+            batch[i]();
+        }
     }
     inDrainTasks_ = false;
 }
@@ -505,7 +574,7 @@ void PluginHost::createInstance(const std::string &instanceId,
 }
 
 void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
-    if (!inst || inst->destroyed) return;
+    if (!inst || inst->destroyed || inst->pendingDestroy) return;
     double dpr = inst->geom.dpr > 0 ? inst->geom.dpr : 1.0;
     int fullW = std::max(1, (int)std::llround(inst->geom.width * dpr));
     int fullH = std::max(1, (int)std::llround(inst->geom.height * dpr));
@@ -576,16 +645,16 @@ void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
 }
 
 void PluginHost::updateGeometry(const std::string &instanceId, const FlashGeom &geom) {
-    if (GetCurrentThreadId() == workerTid_) {
+    if (GetCurrentThreadId() == workerTid_ && nestedPumpDepth_ == 0 && activeTrampolineStack_.empty()) {
         auto it = instances_.find(instanceId);
-        if (it == instances_.end()) return;
+        if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
         it->second->geom = geom;
         applyGeometryOnThread(it->second);
         return;
     }
     postTask([this, instanceId, geom]() {
         auto it = instances_.find(instanceId);
-        if (it == instances_.end()) return;
+        if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
         it->second->geom = geom;
         applyGeometryOnThread(it->second);
     });
@@ -598,25 +667,48 @@ void PluginHost::setManualHidden(bool hidden) {
 
 void PluginHost::syncAllWindowPositions() {
     if (!running_.load()) return;
-    if (GetCurrentThreadId() == workerTid_) {
-        for (auto &kv : instances_) applyGeometryOnThread(kv.second);
+    if (GetCurrentThreadId() == workerTid_ && nestedPumpDepth_ == 0 && activeTrampolineStack_.empty()) {
+        std::vector<std::string> ids;
+        ids.reserve(instances_.size());
+        for (auto &kv : instances_) ids.push_back(kv.first);
+        for (const auto &id : ids) {
+            auto it = instances_.find(id);
+            if (it != instances_.end()) applyGeometryOnThread(it->second);
+        }
         return;
     }
     postTask([this]() {
-        for (auto &kv : instances_) applyGeometryOnThread(kv.second);
+        std::vector<std::string> ids;
+        ids.reserve(instances_.size());
+        for (auto &kv : instances_) ids.push_back(kv.first);
+        for (const auto &id : ids) {
+            auto it = instances_.find(id);
+            if (it != instances_.end()) applyGeometryOnThread(it->second);
+        }
     });
 }
 
 void PluginHost::destroyInstance(const std::string &instanceId) {
+    if (GetCurrentThreadId() == workerTid_) {
+        auto it = instances_.find(instanceId);
+        if (it != instances_.end() && it->second) {
+            it->second->pendingDestroy = true;
+        }
+    }
     postTask([this, instanceId]() { destroyInstanceOnThread(instanceId); });
 }
 
 void PluginHost::destroyAllInstances() {
-    if (GetCurrentThreadId() == workerTid_) {
+    if (GetCurrentThreadId() == workerTid_ && nestedPumpDepth_ == 0 && activeTrampolineStack_.empty()) {
         std::vector<std::string> ids;
         for (auto &kv : instances_) ids.push_back(kv.first);
         for (const auto &id : ids) destroyInstanceOnThread(id);
     } else {
+        if (GetCurrentThreadId() == workerTid_) {
+            for (auto &kv : instances_) {
+                if (kv.second) kv.second->pendingDestroy = true;
+            }
+        }
         postTask([this]() { destroyAllInstances(); });
     }
 }
@@ -625,9 +717,39 @@ void PluginHost::destroyInstanceOnThread(const std::string &instanceId) {
     auto it = instances_.find(instanceId);
     if (it == instances_.end()) return;
     PluginInstanceWin *inst = it->second;
+    if (nestedPumpDepth_ > 0 || !activeTrampolineStack_.empty() || inst->pinCount > 0) {
+        inst->pendingDestroy = true;
+        postTask([this, instanceId]() { destroyInstanceOnThread(instanceId); });
+        return;
+    }
     inst->destroyed = true;
+    inst->pendingDestroy = true;
+    instances_.erase(it); // Erase first so no reentrant call can double-destroy
 
-    for (auto &skv : inst->streams) {
+    for (auto tit = timers_.begin(); tit != timers_.end(); ) {
+        if (tit->second.instanceId == instanceId) {
+            if (msgHwnd_) KillTimer(msgHwnd_, tit->first);
+            tit = timers_.erase(tit);
+        } else {
+            ++tit;
+        }
+    }
+
+    for (auto sit = sessions_.begin(); sit != sessions_.end(); ) {
+        if (sit->second && sit->second->instanceId == instanceId) {
+            if (sit->second->callFiber) {
+                DeleteFiber(sit->second->callFiber);
+                sit->second->callFiber = nullptr;
+            }
+            sit = sessions_.erase(sit);
+        } else {
+            ++sit;
+        }
+    }
+
+    auto streams = std::move(inst->streams);
+    inst->streams.clear();
+    for (auto &skv : streams) {
         ActiveStreamWin *st = skv.second;
         if (!st->closed && pluginFuncs_.destroystream) {
             pluginFuncs_.destroystream(&inst->npp, &st->npStream, NPRES_USER_BREAK);
@@ -636,26 +758,31 @@ void PluginHost::destroyInstanceOnThread(const std::string &instanceId) {
         if (!st->tempFilePath.empty()) DeleteFileW(st->tempFilePath.c_str());
         delete st;
     }
-    inst->streams.clear();
 
     if (pluginFuncs_.destroy && inst->npp.pdata) {
         NPSavedData *saved = nullptr;
         pluginFuncs_.destroy(&inst->npp, &saved);
+        inst->npp.pdata = nullptr;
     }
-    if (inst->windowObj) { NPRuntimeWin::invalidateHostProxy(inst->windowObj); NPRuntimeWin::releaseObject(inst->windowObj); }
-    if (inst->elementObj) { NPRuntimeWin::invalidateHostProxy(inst->elementObj); NPRuntimeWin::releaseObject(inst->elementObj); }
-    if (inst->pluginHwnd) DestroyWindow(inst->pluginHwnd);
-    if (inst->containerHwnd) DestroyWindow(inst->containerHwnd);
 
+    auto proxies = std::move(inst->hostProxies);
+    inst->hostProxies.clear();
+    for (NPObject *p : proxies) NPRuntimeWin::invalidateHostProxy(p);
+    if (inst->windowObj) { NPRuntimeWin::releaseObject(inst->windowObj); inst->windowObj = nullptr; }
+    if (inst->elementObj) { NPRuntimeWin::releaseObject(inst->elementObj); inst->elementObj = nullptr; }
+
+    if (inst->pluginHwnd) { DestroyWindow(inst->pluginHwnd); inst->pluginHwnd = nullptr; }
+    if (inst->containerHwnd) { DestroyWindow(inst->containerHwnd); inst->containerHwnd = nullptr; }
+
+    inst->npp.ndata = nullptr;
     delete inst;
-    instances_.erase(it);
     if (callbacks_.onInstanceCountChanged) callbacks_.onInstanceCountChanged(instances_.size());
 }
 
 #pragma mark - Stream Delivery & NPN_GetURL/PostURL
 
 void PluginHost::deliverURLNotifyOnThread(PluginInstanceWin *inst, uint64_t notifyId, const std::string &url, NPReason reason) {
-    if (!inst || inst->destroyed) return;
+    if (!inst || inst->destroyed || inst->pendingDestroy) return;
     auto it = inst->pendingNotifies.find(notifyId);
     if (it == inst->pendingNotifies.end()) return;
     void *ndata = it->second.first;
@@ -668,7 +795,7 @@ void PluginHost::deliverURLNotifyOnThread(PluginInstanceWin *inst, uint64_t noti
 
 NPError PluginHost::handleNPNGetURL(PluginInstanceWin *inst, const std::string &url, const std::string &target,
                                     void *notifyData, bool wantNotify) {
-    if (!inst || inst->destroyed) return NPERR_INVALID_INSTANCE_ERROR;
+    if (!inst || inst->destroyed || inst->pendingDestroy) return NPERR_INVALID_INSTANCE_ERROR;
     std::string lower = url.substr(0, 11);
     std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
     if (lower == "javascript:") {
@@ -678,7 +805,7 @@ NPError PluginHost::handleNPNGetURL(PluginInstanceWin *inst, const std::string &
             std::string instId = inst->instanceId;
             postTask([this, instId, url, notifyData]() {
                 auto it = instances_.find(instId);
-                if (it != instances_.end() && !it->second->destroyed && pluginFuncs_.urlnotify) {
+                if (it != instances_.end() && !it->second->destroyed && !it->second->pendingDestroy && pluginFuncs_.urlnotify) {
                     pluginFuncs_.urlnotify(&it->second->npp, url.c_str(), NPRES_DONE, notifyData);
                 }
             });
@@ -699,7 +826,7 @@ NPError PluginHost::handleNPNGetURL(PluginInstanceWin *inst, const std::string &
 
 NPError PluginHost::handleNPNPostURL(PluginInstanceWin *inst, const std::string &url, const std::string &target,
                                      const std::vector<uint8_t> &body, bool isFile, void *notifyData, bool wantNotify) {
-    if (!inst || inst->destroyed) return NPERR_INVALID_INSTANCE_ERROR;
+    if (!inst || inst->destroyed || inst->pendingDestroy) return NPERR_INVALID_INSTANCE_ERROR;
     std::vector<uint8_t> payload = body;
     if (isFile && !body.empty()) {
         std::string path((const char *)body.data(), body.size());
@@ -728,7 +855,7 @@ void PluginHost::deliverStreamOpen(const std::string &instanceId, const std::str
                                    bool wantNotify, uint64_t notifyId) {
     postTask([this, instanceId, streamId, url, mimeType, totalLen, headers, wantNotify, notifyId]() {
         auto it = instances_.find(instanceId);
-        if (it == instances_.end() || it->second->destroyed) return;
+        if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
         PluginInstanceWin *inst = it->second;
 
         auto *st = new ActiveStreamWin();
@@ -771,7 +898,7 @@ void PluginHost::deliverStreamOpen(const std::string &instanceId, const std::str
 void PluginHost::deliverStreamData(const std::string &instanceId, const std::string &streamId, std::vector<uint8_t> chunk) {
     postTask([this, instanceId, streamId, chunk = std::move(chunk)]() {
         auto it = instances_.find(instanceId);
-        if (it == instances_.end() || it->second->destroyed) return;
+        if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
         PluginInstanceWin *inst = it->second;
         auto sit = inst->streams.find(streamId);
         if (sit == inst->streams.end() || sit->second->closed || chunk.empty()) return;
@@ -784,7 +911,7 @@ void PluginHost::deliverStreamData(const std::string &instanceId, const std::str
         if (st->stype != NP_ASFILEONLY && pluginFuncs_.write) {
             int32_t rem = (int32_t)chunk.size();
             int32_t pos = 0;
-            while (rem > 0 && !inst->destroyed && !st->closed) {
+            while (rem > 0 && !inst->destroyed && !inst->pendingDestroy && !st->closed) {
                 int32_t ready = pluginFuncs_.writeready ? pluginFuncs_.writeready(&inst->npp, &st->npStream) : rem;
                 if (ready <= 0) ready = rem;
                 int32_t toWrite = std::min(rem, ready);
@@ -805,7 +932,7 @@ void PluginHost::deliverStreamData(const std::string &instanceId, const std::str
 void PluginHost::deliverStreamEnd(const std::string &instanceId, const std::string &streamId, int16_t reason) {
     postTask([this, instanceId, streamId, reason]() {
         auto it = instances_.find(instanceId);
-        if (it == instances_.end() || it->second->destroyed) return;
+        if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
         PluginInstanceWin *inst = it->second;
         auto sit = inst->streams.find(streamId);
         if (sit == inst->streams.end()) return;
@@ -814,20 +941,20 @@ void PluginHost::deliverStreamEnd(const std::string &instanceId, const std::stri
         if (st->tempFile != INVALID_HANDLE_VALUE) {
             CloseHandle(st->tempFile);
             st->tempFile = INVALID_HANDLE_VALUE;
-            if (reason == NPRES_DONE && pluginFuncs_.asfile && !st->tempFilePath.empty()) {
+            if (reason == NPRES_DONE && pluginFuncs_.asfile && !st->tempFilePath.empty() && !inst->pendingDestroy) {
                 std::string p8 = wideToUtf8(st->tempFilePath);
                 pluginFuncs_.asfile(&inst->npp, &st->npStream, p8.c_str());
             }
         }
-        if (pluginFuncs_.destroystream) {
+        if (pluginFuncs_.destroystream && !inst->destroyed) {
             pluginFuncs_.destroystream(&inst->npp, &st->npStream, reason);
         }
-        if (st->wantNotify && st->notifyId > 0) {
+        if (st->wantNotify && st->notifyId > 0 && !inst->destroyed && !inst->pendingDestroy) {
             deliverURLNotifyOnThread(inst, st->notifyId, st->url, reason);
         }
         if (!st->tempFilePath.empty()) DeleteFileW(st->tempFilePath.c_str());
         delete st;
-        inst->streams.erase(sit);
+        inst->streams.erase(streamId);
     });
 }
 
@@ -841,8 +968,9 @@ void PluginHost::deliverURLNotify(const std::string &instanceId, uint64_t notify
 #pragma mark - Timers & Async Calls
 
 uint32_t PluginHost::scheduleTimer(PluginInstanceWin *inst, uint32_t intervalMs, bool repeat, void (*cb)(NPP, uint32_t)) {
+    if (!inst || inst->destroyed || inst->pendingDestroy) return 0;
     uint32_t tid = nextTimerId_++;
-    timers_[tid] = PluginTimerWin{tid, repeat, cb, &inst->npp};
+    timers_[tid] = PluginTimerWin{tid, repeat, cb, inst->instanceId};
     SetTimer(msgHwnd_, (UINT_PTR)tid, std::max<UINT>(1, intervalMs), nullptr);
     return tid;
 }
@@ -854,9 +982,17 @@ void PluginHost::unscheduleTimer(uint32_t timerId) {
 }
 
 void PluginHost::scheduleAsyncCall(NPP npp, void (*func)(void *), void *userData) {
-    postTask([npp, func, userData]() {
-        auto *inst = instFromNPP(npp);
-        if (!inst || !inst->destroyed) func(userData);
+    if (!func) return;
+    auto *inst = instFromNPP(npp);
+    if (npp && (!inst || inst->destroyed || inst->pendingDestroy)) return;
+    std::string instId = inst ? inst->instanceId : "";
+    postTask([this, hasInst = (npp != nullptr), instId, func, userData]() {
+        if (!running_.load()) return;
+        if (hasInst) {
+            auto it = instances_.find(instId);
+            if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy) return;
+        }
+        func(userData);
     });
 }
 
@@ -864,7 +1000,7 @@ void PluginHost::scheduleAsyncCall(NPP npp, void (*func)(void *), void *userData
 
 bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, NPVariant *outResult) {
     if (outResult) VOID_TO_NPVARIANT(*outResult);
-    if (!inst || inst->destroyed) return false;
+    if (!inst || inst->destroyed || inst->pendingDestroy) return false;
     if (std::getenv("MACFLASH_DEBUG")) {
         std::fprintf(stderr, "[NPAPI][EVAL] tramp=%zu script=%.90s\n",
                      activeTrampolineStack_.size(), script.c_str());
@@ -908,6 +1044,7 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
         return true;
     }
 
+    ScopedNestedPump pump(*this, inst);
     struct EvalState {
         bool done = false;
         bool ok = false;
@@ -921,21 +1058,26 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
     });
 
     ULONGLONG deadline = GetTickCount64() + 1500;
-    while (!st->done) {
+    while (!st->done && !inst->destroyed && !inst->pendingDestroy) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) {
+                PostQuitMessage((int)m.wParam);
+                deadline = 0;
+                break;
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
-            if (st->done) break;
+            if (st->done || inst->destroyed || inst->pendingDestroy) break;
         }
-        if (st->done) break;
+        if (st->done || inst->destroyed || inst->pendingDestroy) break;
         ULONGLONG now = GetTickCount64();
         if (now >= deadline) break;
         DWORD rem = (DWORD)std::min<ULONGLONG>(15, deadline - now);
         MsgWaitForMultipleObjects(0, nullptr, FALSE, rem, QS_ALLINPUT);
     }
     if (st->done && st->ok && outResult) NPRuntimeWin::decodeVariant(st->val, outResult);
-    if (std::getenv("MACFLASH_DEBUG") && !st->done) {
+    if (std::getenv("MACFLASH_DEBUG") && !st->done && !inst->pendingDestroy) {
         std::fprintf(stderr, "[NPAPI][EVAL][TIMEOUT] script=%.90s\n", script.c_str());
     }
     setTraceStage("idle");
@@ -1002,7 +1144,7 @@ bool PluginHost::hostInvoke(PluginInstanceWin *inst, const std::string &expr, co
 bool PluginHost::hasFlashMethod(const std::string &instanceId, const std::string &name) {
     if (!running_.load()) return false;
     auto it = instances_.find(instanceId);
-    if (it == instances_.end() || it->second->destroyed || !pluginFuncs_.getvalue) return false;
+    if (it == instances_.end() || it->second->destroyed || it->second->pendingDestroy || !pluginFuncs_.getvalue) return false;
     NPObject *pluginObj = nullptr;
     pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
     bool has = false;
@@ -1024,7 +1166,7 @@ VOID WINAPI PluginHost::trampolineFiberProc(LPVOID param) {
     reply.obj["result"].obj["t"] = JsonValue::makeString("void");
 
     auto it = self->instances_.find(sess->instanceId);
-    if (it != self->instances_.end() && !it->second->destroyed && self->pluginFuncs_.getvalue) {
+    if (it != self->instances_.end() && !it->second->destroyed && !it->second->pendingDestroy && self->pluginFuncs_.getvalue) {
         NPObject *pluginObj = nullptr;
         self->pluginFuncs_.getvalue(&it->second->npp, NPPVpluginScriptableNPObject, &pluginObj);
         if (pluginObj && pluginObj->_class && pluginObj->_class->invoke) {
@@ -1052,6 +1194,8 @@ VOID WINAPI PluginHost::trampolineFiberProc(LPVOID param) {
 
 std::string PluginHost::beginFlashInvoke(const std::string &instanceId, const std::string &method, const JsonValue &argsArr) {
     if (!running_.load() || !mainFiber_) return "{\"ok\":false}";
+    auto iit = instances_.find(instanceId);
+    if (iit == instances_.end() || iit->second->destroyed || iit->second->pendingDestroy) return "{\"ok\":false}";
     uint32_t callId = nextCallId_.fetch_add(1);
     auto sess = std::make_shared<TrampolineSession>();
     sess->callId = callId;
@@ -1073,6 +1217,7 @@ std::string PluginHost::beginFlashInvoke(const std::string &instanceId, const st
         sess->callFiber = nullptr;
         sessions_.erase(callId);
     }
+    scheduleDeferredDrainIfReady();
     return packet;
 }
 
@@ -1096,6 +1241,7 @@ std::string PluginHost::continueTrampoline(uint32_t callId, uint32_t evalReqId, 
         sess->callFiber = nullptr;
         sessions_.erase(callId);
     }
+    scheduleDeferredDrainIfReady();
     return packet;
 }
 

@@ -626,6 +626,7 @@ std::string WebViewHost::getCookiesSync(const std::string &url) {
     };
 
     if (GetCurrentThreadId() == uiThreadId_) {
+        PluginHost::ScopedNestedPump pump(pluginHost_);
         startQuery();
         ULONGLONG deadline = GetTickCount64() + 300;
         while (true) {
@@ -635,6 +636,11 @@ std::string WebViewHost::getCookiesSync(const std::string &url) {
             }
             MSG m;
             while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_QUIT) {
+                    PostQuitMessage((int)m.wParam);
+                    deadline = 0;
+                    break;
+                }
                 TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
