@@ -8,7 +8,10 @@ __pycache__/
 
 # Build outputs & runtime artifacts
 build/
+Windows/vendor/
 *.o
+*.obj
+*.exe
 *.dSYM/
 *.sock
 *.log
@@ -17,6 +20,7 @@ build/
 *.dll
 *.dmg
 *.pkg
+*.msi
 *.lzma
 *.zip
 

@@ -1,0 +1,42 @@
+name: Build & Verify Windows Edition
+
+on:
+  push:
+    branches: [ windows, main ]
+  pull_request:
+    branches: [ windows, main ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build TinyFlashBrowser.exe & WinSmokeTest.exe
+        shell: cmd
+        run: Windows\build.bat
+
+      - name: Generate AVM1 + AS3 test SWFs
+        run: python Tests/generate_test_swf.py
+
+      - name: Fetch official no-timebomb NPSWF64 (32.0.0.371) for smoke test
+        run: python scripts/fetch_flash_plugin_win.py
+
+      - name: Run real Windows NPAPI + ExternalInterface + Trampoline smoke test
+        shell: cmd
+        run: build\windows\WinSmokeTest.exe NPSWF64_32_0_0_371.dll
+
+      - name: Upload TinyFlashBrowser Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TinyFlashBrowser-win64
+          path: |
+            build/windows/TinyFlashBrowser.exe
+            build/windows/flash_shim.js

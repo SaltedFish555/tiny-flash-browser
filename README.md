@@ -1,6 +1,6 @@
-# Tiny Flash Browser (macOS)
+# Tiny Flash Browser (macOS & Windows)
 
-一款面向 Apple Silicon (`arm64`) macOS 的**超轻量原生浏览器**——自研核心代码仅 **368 KB**，直接基于系统自带的 `WKWebView` 运行原版无时间锁 Adobe Flash（NPAPI v32.0.0.371），无需打包庞大的老版本 Chromium / CEF / Electron。
+一款**超轻量原生浏览器**（macOS 自研核心 **368 KB**，Windows 单体 `TinyFlashBrowser.exe` 约 **250 KB**），直接复用系统自带 WebView（macOS `WKWebView` / Windows `Edge WebView2`）运行原版无时间锁 Adobe Flash（NPAPI），无需打包 150–300 MB 的老版本 Chromium / CEF / Electron。
 
 > 详细架构设计与“为何如此之小”的拆解，见：[docs/超轻量macOS原生Flash方案说明.md](docs/超轻量macOS原生Flash方案说明.md)
 
@@ -55,6 +55,22 @@ python3 Tests/generate_test_swf.py && python3 Tests/run_smoke_test.py
 # 启动本地综合测试页（需通过 HTTP 访问以完整体验 ExternalInterface）
 python3 -m http.server 8080 --directory Tests &
 ./build/MacFlashBrowser.app/Contents/MacOS/MacFlashBrowser http://127.0.0.1:8080/test_page.html
+```
+
+### Windows 版快速开始（`windows` 分支）
+
+- **环境要求**：Windows 10/11 (x64)、已内置 Edge WebView2 运行时、Visual Studio Build Tools (`x64 Native Tools Command Prompt`)。
+- **绿色免注册**：支持任意 64 位 `NPSWF64_*.dll`（如 `32.0.0.371` 原版无时间锁或 `34.0.0.192`），直接放在 `TinyFlashBrowser.exe` 同目录即可加载，无需 `regsvr32` 注册 ActiveX。
+
+```bat
+:: 1. 下载无时间锁原版 64 位插件 NPSWF64_32_0_0_371.dll（或直接把你自己的 NPSWF64_*.dll 放到同目录）
+python scripts\fetch_flash_plugin_win.py
+
+:: 2. 在 x64 Native Tools Command Prompt 下自动拉取 WebView2 SDK 并编译单体 exe
+Windows\build.bat
+
+:: 3. 运行（自动识别同目录的 NPSWF64*.dll，也可用 --plugin 指定路径）
+build\windows\TinyFlashBrowser.exe "https://www.4399.com/flash/zmhj.htm?g=3"
 ```
 
 ---

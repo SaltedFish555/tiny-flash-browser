@@ -360,6 +360,8 @@
     try {
       if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.macflash) {
         window.webkit.messageHandlers.macflash.postMessage(msg);
+      } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(msg);
       }
     } catch (e) {}
   }
