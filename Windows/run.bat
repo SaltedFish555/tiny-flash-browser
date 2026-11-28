@@ -5,6 +5,11 @@ set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 for %%I in ("%SCRIPT_DIR%\..") do set "ROOT_DIR=%%~fI"
 
+:: 0. Kill stale/hung instances. They share one WebView2 browser process (same user-data folder), and
+::    Win32 attaches all their input queues together: one hung old instance freezes mouse/keyboard of every new one.
+taskkill /f /im TinyFlashBrowser.exe >nul 2>&1
+taskkill /f /im TinyFlashBrowser_console.exe >nul 2>&1
+
 :: 1. Auto-load VS environment if msbuild is not in PATH
 where msbuild >nul 2>&1
 if errorlevel 1 call :init_vs

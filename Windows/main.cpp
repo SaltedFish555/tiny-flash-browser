@@ -214,6 +214,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     }
     std::fprintf(stderr, "[TFB] TinyFlashBrowser starting...%s\n", noFlash ? " (--no-flash: plugin disabled)" : "");
 
+    // Other running instances share our WebView2 browser process; if one of them is hung, Windows'
+    // attached input queues freeze all mouse/keyboard input of this instance too (busy cursor, dead UI).
+    for (HWND other = FindWindowExW(nullptr, nullptr, L"TinyFlashMainWindow", nullptr); other;
+         other = FindWindowExW(nullptr, other, L"TinyFlashMainWindow", nullptr)) {
+        DWORD opid = 0;
+        GetWindowThreadProcessId(other, &opid);
+        std::fprintf(stderr, "[TFB][WARN] Another TinyFlashBrowser instance is running (pid %lu, hung=%d). "
+                             "Close it (taskkill /f /pid %lu) or this window may not receive any input!\n",
+                     (unsigned long)opid, (int)IsHungAppWindow(other), (unsigned long)opid);
+    }
+
     if (pluginPath.empty() && !noFlash) pluginPath = PluginHost::findDefaultPluginDll();
     std::fprintf(stderr, "[TFB] Plugin DLL: %s\n", pluginPath.empty() ? "(not found)" : wideToUtf8(pluginPath).c_str());
 
