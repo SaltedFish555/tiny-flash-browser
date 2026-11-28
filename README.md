@@ -1,6 +1,6 @@
 # Tiny Flash Browser (macOS & Windows)
 
-一款**超轻量原生浏览器**（macOS 自研核心 **368 KB**，Windows 单体 `TinyFlashBrowser.exe` 约 **250 KB**），直接复用系统自带 WebView（macOS `WKWebView` / Windows `Edge WebView2`）运行原版无时间锁 Adobe Flash（NPAPI），无需打包 150–300 MB 的老版本 Chromium / CEF / Electron。
+一款**超轻量原生浏览器**（macOS 自研核心 **368 KB**，Windows 静态免依赖单体 `TinyFlashBrowser.exe` 仅 **534 KB** / 压缩包 **268 KB**），直接复用系统自带 WebView（macOS `WKWebView` / Windows `Edge WebView2`）运行原版无时间锁 Adobe Flash（NPAPI），无需打包 150–300 MB 的老版本 Chromium / CEF / Electron。
 
 > 详细架构设计与“为何如此之小”的拆解，见：[docs/超轻量macOS原生Flash方案说明.md](docs/超轻量macOS原生Flash方案说明.md)
 
@@ -85,8 +85,15 @@ build\windows\TinyFlashBrowser.exe "https://www.4399.com/flash/zmhj.htm?g=3"
 │   ├── npapi_headers/        # macOS 64-bit NPAPI / NPRuntime 头文件
 │   └── TimeFreezeHook.c      # 可选时间锁绕过钩子（针对 >= 32.0.0.387 带时间锁版本）
 ├── Shared/                   # 两端共享的 Unix Domain Socket 长度前缀帧传输层
+├── Windows/                  # Windows 原生版：Win32 + Edge WebView2 + 原生 64 位 NPAPI + WinHTTP 代理
+│   ├── PluginHost.cpp        # 独立 STA 线程加载 NPSWF64*.dll、HWND 裁剪叠加窗口与跳板桥
+│   ├── WebViewHost.cpp       # 零依赖 WebView2 宿主、跨 iframe 通信、Cookie 同步与登录弹窗
+│   ├── NetworkProxy.cpp      # WinHTTP 流式 GET/POST（含 HTTP 头体拆分）与 Cookie 双向同步
+│   ├── smoke_test.cpp        # 无头 Windows 真实 NPSWF64 冒烟测试（AVM1 / AS3 / Trampoline）
+│   └── build.bat             # 自动拉取 WebView2 SDK 并静态编译单体 TinyFlashBrowser.exe
 ├── scripts/
-│   └── fetch_flash_plugin.py # 从 Internet Archive 定向提取并校验 32.0.0.371 插件
+│   ├── fetch_flash_plugin.py     # macOS：从 Internet Archive 提取 32.0.0.371 Flash Player.plugin
+│   └── fetch_flash_plugin_win.py # Windows：纯 Python 从官方安装包 .rsrc 提取 NPSWF64_32_0_0_371.dll
 ├── Tests/                    # 纯 Python 测试 SWF 生成器、综合测试页与自动化冒烟测试
 ├── docs/
 │   └── 超轻量macOS原生Flash方案说明.md
