@@ -1,0 +1,28 @@
+# macOS / Editor / Python
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+.vscode/
+.idea/
+
+# Build outputs & runtime artifacts
+build/
+*.o
+*.dSYM/
+*.sock
+*.log
+
+# Windows Flash DLLs & installer archives
+*.dll
+*.dmg
+*.pkg
+*.lzma
+*.zip
+
+# Proprietary Adobe Flash plugin binary (fetch via scripts/fetch_flash_plugin.py)
+Flash Player.plugin/
+
+# Generated test SWF binaries (regenerate via Tests/generate_test_swf.py)
+Tests/demo_interactive.swf
+Tests/demo_as3_ei.swf

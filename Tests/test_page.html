@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>MacFlash WKWebView + x86_64 NPAPI 综合验证页</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 20px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      background: #0f172a; color: #e2e8f0;
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; color: #38bdf8; }
+    .sub { color: #94a3b8; font-size: 13px; margin-bottom: 18px; }
+    .grid { display: grid; grid-template-columns: 460px 1fr; gap: 18px; align-items: start; }
+    .card {
+      background: #1e293b; border: 1px solid #334155; border-radius: 10px;
+      padding: 14px; margin-bottom: 16px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 14px; color: #f8fafc; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; background: #064e3b; color: #6ee7b7;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button {
+      background: #2563eb; color: #fff; border: none; border-radius: 6px;
+      padding: 7px 12px; font-size: 12px; cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
+    .scroll-box {
+      height: 170px; overflow-y: auto; border: 2px dashed #475569;
+      padding: 12px; border-radius: 8px; background: #0b1120;
+    }
+    #log {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; background: #020617; color: #a7f3d0;
+      padding: 10px; border-radius: 8px; height: 340px; overflow-y: auto;
+      white-space: pre-wrap; border: 1px solid #1e293b;
+    }
+    .flash-slot {
+      border: 1px solid #475569; display: inline-block; background: #020617;
+    }
+  </style>
+</head>
+<body>
+  <h1>MacFlash Native NPAPI Bridge (WKWebView arm64 + Rosetta 2 x86_64)</h1>
+  <div class="sub">
+    插件检测: <span id="pluginStatus" class="badge">检测中...</span>
+    &nbsp;|&nbsp; 验证顺序: 橙条在顶、绿三角指上、紫条在底、青金方块流畅旋转
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <h2>1. AVM1 动画 + 鼠键交互 + NPN_GetURL + GetVariable</h2>
+        <div class="flash-slot">
+          <embed id="swfAvm1" name="swfAvm1"
+                 src="demo_interactive.swf"
+                 type="application/x-shockwave-flash"
+                 width="420" height="240"
+                 wmode="direct" allowscriptaccess="always" />
+        </div>
+        <div class="btn-row">
+          <button onclick="testGetVar()">JS 读 Flash 变量 (GetVariable)</button>
+          <button onclick="testSetVar()">JS 写 Flash 变量 (SetVariable)</button>
+          <button onclick="testStopPlay()">暂停 / 继续动画</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. AS3 ExternalInterface 同步双向互调 &amp; 滚动裁剪测试</h2>
+        <p style="font-size:12px;color:#94a3b8;margin:0 0 8px;">
+          下方虚线框可垂直滚动，用于验证 CALayerHost 随容器裁剪；点击按钮测试 JS → Flash → JS → Flash 同步跳板闭环：
+        </p>
+        <div class="scroll-box">
+          <div style="height:24px;color:#64748b;font-size:12px;">↓ 向下滚动测试容器裁剪 ↓</div>
+          <div class="flash-slot">
+            <object id="swfAs3Obj" classid="clsid:D27CDB6E-AE6D-11cf-96B8-444553540000" width="420" height="120">
+              <param name="movie" value="demo_as3_ei.swf" />
+              <param name="allowScriptAccess" value="always" />
+              <param name="wmode" value="direct" />
+              <embed id="swfAs3" name="swfAs3"
+                     src="demo_as3_ei.swf"
+                     type="application/x-shockwave-flash"
+                     width="420" height="120"
+                     wmode="direct" allowscriptaccess="always" />
+            </object>
+          </div>
+          <div style="height:140px;padding-top:16px;color:#64748b;font-size:12px;">滚动测试底部填充区</div>
+        </div>
+        <div class="btn-row">
+          <button onclick="testExternalInterface()">同步调用 AS3 pingFlash() (触发跳板嵌套回 JS)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>实时事件与双向 RPC 日志</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+
+  <script>
+    var logEl = document.getElementById("log");
+    function addLog(tag, msg) {
+      var ts = new Date().toLocaleTimeString();
+      logEl.textContent += "[" + ts + "] [" + tag + "] " + msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    // Check spoofed navigator.plugins
+    var fp = navigator.plugins && navigator.plugins["Shockwave Flash"];
+    document.getElementById("pluginStatus").textContent = fp
+      ? ("已识别: " + fp.description)
+      : "未检测到插件";
+    addLog("SHIM", "navigator.plugins['Shockwave Flash'] = " + (fp ? fp.description : "none"));
+
+    // Callback invoked by AVM1 SWF via NPN_GetURL("javascript:...")
+    window.onFlashEvent = function (type, detail) {
+      addLog("FLASH->JS", type + ": " + detail);
+    };
+
+    // Callback invoked by AS3 ExternalInterface.call("onAS3Ready", ...)
+    window.onAS3Ready = function (msg) {
+      addLog("AS3->JS", "onAS3Ready: " + msg);
+      return "ACK_FROM_PAGE_JS";
+    };
+
+    // Reentrant callback invoked synchronously DURING pingFlash() to verify trampoline!
+    window.jsEchoForTrampoline = function (arg) {
+      addLog("TRAMPOLINE", "AS3 inside pingFlash synchronously called jsEchoForTrampoline('" + arg + "')");
+      return String(arg).toUpperCase() + "_OK";
+    };
+
+    var isPlaying = true;
+    function testGetVar() {
+      var el = document.getElementById("swfAvm1");
+      var st = el.GetVariable("swfStatus");
+      var cc = el.GetVariable("clickCount");
+      var ld = el.GetVariable("loadedStatus");
+      addLog("JS->AVM1", "GetVariable => swfStatus=" + st + ", clickCount=" + cc + ", loadedStatus=" + ld);
+    }
+
+    function testSetVar() {
+      var el = document.getElementById("swfAvm1");
+      var val = "updated_" + Math.floor(Math.random() * 1000);
+      el.SetVariable("swfStatus", val);
+      var readBack = el.GetVariable("swfStatus");
+      addLog("JS->AVM1", "SetVariable('" + val + "') -> readBack='" + readBack + "'");
+    }
+
+    function testStopPlay() {
+      var el = document.getElementById("swfAvm1");
+      if (isPlaying) { el.StopPlay(); isPlaying = false; addLog("JS->AVM1", "StopPlay()"); }
+      else { el.Play(); isPlaying = true; addLog("JS->AVM1", "Play()"); }
+    }
+
+    function testExternalInterface() {
+      var el = document.getElementById("swfAs3");
+      var t0 = performance.now();
+      var res;
+      if (typeof el.pingFlash === "function") {
+        res = el.pingFlash("hello_macflash");
+      } else {
+        // Direct CallFunction fallback if __flash__addCallback wasn't bound yet
+        var xml = el.CallFunction('<invoke name="pingFlash" returntype="javascript"><arguments><string>hello_macflash</string></arguments></invoke>');
+        res = "rawXML=" + xml;
+      }
+      var dt = (performance.now() - t0).toFixed(1);
+      addLog("JS->AS3->JS", "pingFlash returned in " + dt + "ms => " + res);
+    }
+  </script>
+</body>
+</html>
