@@ -3,7 +3,11 @@
 __pycache__/
 *.pyc
 *.pyo
-.vscode/
+.vscode/*
+!.vscode/tasks.json
+!.vscode/launch.json
+.vs/
+*.user
 .idea/
 
 # Build outputs & runtime artifacts

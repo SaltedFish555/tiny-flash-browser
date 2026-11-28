@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{A7B8C9D0-1234-4E5F-8A9B-0C1D2E3F4A5B}</ProjectGuid>
+    <RootNamespace>TinyFlashBrowser</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)..\build\vs\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)..\build\vs\obj\$(Configuration)\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <PreBuildEvent>
+      <Command>if not exist "$(ProjectDir)vendor\webview2\build\native\include\WebView2.h" (if not exist "$(ProjectDir)vendor\webview2" mkdir "$(ProjectDir)vendor\webview2" &amp; powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40' -OutFile '$(ProjectDir)vendor\webview2\wv2.zip'; Expand-Archive -Force '$(ProjectDir)vendor\webview2\wv2.zip' '$(ProjectDir)vendor\webview2'; Remove-Item '$(ProjectDir)vendor\webview2\wv2.zip'")</Command>
+    </PreBuildEvent>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>Disabled</Optimization>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)vendor\webview2\build\native\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NOMINMAX;WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <DisableSpecificWarnings>4068;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <EntryPointSymbol>wWinMainCRTStartup</EntryPointSymbol>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>$(ProjectDir)vendor\webview2\build\native\x64\WebView2LoaderStatic.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;shell32.lib;shlwapi.lib;winhttp.lib;advapi32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)..\HostApp\Resources\flash_shim.js" "$(OutDir)flash_shim.js" &gt;nul
+if exist "$(ProjectDir)..\NPSWF64_32_0_0_371.dll" copy /Y "$(ProjectDir)..\NPSWF64_32_0_0_371.dll" "$(OutDir)NPSWF64_32_0_0_371.dll" &gt;nul</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <PreBuildEvent>
+      <Command>if not exist "$(ProjectDir)vendor\webview2\build\native\include\WebView2.h" (if not exist "$(ProjectDir)vendor\webview2" mkdir "$(ProjectDir)vendor\webview2" &amp; powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40' -OutFile '$(ProjectDir)vendor\webview2\wv2.zip'; Expand-Archive -Force '$(ProjectDir)vendor\webview2\wv2.zip' '$(ProjectDir)vendor\webview2'; Remove-Item '$(ProjectDir)vendor\webview2\wv2.zip'")</Command>
+    </PreBuildEvent>
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <Optimization>MaxSpeed</Optimization>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)vendor\webview2\build\native\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NDEBUG;NOMINMAX;WIN32_LEAN_AND_MEAN;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <DisableSpecificWarnings>4068;%(DisableSpecificWarnings)</DisableSpecificWarnings>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>$(ProjectDir)vendor\webview2\build\native\x64\WebView2LoaderStatic.lib;user32.lib;gdi32.lib;ole32.lib;oleaut32.lib;uuid.lib;comdlg32.lib;shell32.lib;shlwapi.lib;winhttp.lib;advapi32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)..\HostApp\Resources\flash_shim.js" "$(OutDir)flash_shim.js" &gt;nul
+if exist "$(ProjectDir)..\NPSWF64_32_0_0_371.dll" copy /Y "$(ProjectDir)..\NPSWF64_32_0_0_371.dll" "$(OutDir)NPSWF64_32_0_0_371.dll" &gt;nul</Command>
+    </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="NPRuntimeWin.cpp" />
+    <ClCompile Include="PluginHost.cpp" />
+    <ClCompile Include="NetworkProxy.cpp" />
+    <ClCompile Include="WebViewHost.cpp" />
+    <ClCompile Include="main.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="npapi_win.h" />
+    <ClInclude Include="SimpleJson.h" />
+    <ClInclude Include="NPRuntimeWin.h" />
+    <ClInclude Include="PluginHost.h" />
+    <ClInclude Include="NetworkProxy.h" />
+    <ClInclude Include="WebViewHost.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

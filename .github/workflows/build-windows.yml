@@ -23,6 +23,10 @@ jobs:
         shell: cmd
         run: Windows\build.bat
 
+      - name: Verify Visual Studio solution (TinyFlashBrowser.sln Debug|x64)
+        shell: cmd
+        run: msbuild Windows\TinyFlashBrowser.sln /p:Configuration=Debug /p:Platform=x64 /m /nologo /v:minimal
+
       - name: Generate AVM1 + AS3 test SWFs
         run: python Tests/generate_test_swf.py
 

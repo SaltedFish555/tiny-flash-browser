@@ -1,0 +1,15 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Run TinyFlashBrowser (Windows Console)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build/windows/TinyFlashBrowser_console.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}/build/windows",
+      "console": "integratedTerminal",
+      "preLaunchTask": "Build TinyFlashBrowser (Windows)"
+    }
+  ]
+}

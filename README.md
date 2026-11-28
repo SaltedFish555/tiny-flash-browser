@@ -63,12 +63,16 @@ python3 -m http.server 8080 --directory Tests &
 - **源码编译环境**：Windows 10/11 (x64)、已内置 Edge WebView2 运行时、Visual Studio / Build Tools（勾选「使用 C++ 的桌面开发」）。
 - **绿色免注册**：`windows` 分支已内置官方无时间锁 64 位插件 `NPSWF64_32_0_0_371.dll`，也支持把任意 64 位 `NPSWF64_*.dll` 放到 `TinyFlashBrowser.exe` 同目录替换，无需 `regsvr32` 注册 ActiveX。
 
+- **Visual Studio 一键运行（带实时终端日志与断点调试）**：直接双击打开 `Windows\TinyFlashBrowser.sln`，点顶部绿色 **▶ 本地 Windows 调试器（F5）** 即可自动拉取 WebView2 SDK、编译并带控制台窗口启动。
+- **VS Code 一键运行**：打开仓库目录后按 `F5` 或 `Ctrl+Shift+B` 即可自动编译并在内置终端实时运行。
+- **命令行编译运行**：
+
 ```powershell
 # 1. 直接在普通 PowerShell / CMD 下运行（自动查找本机 VS 编译环境并拉取 WebView2 SDK）
 .\Windows\build.bat
 
-# 2. 运行（也可直接双击 build\windows\TinyFlashBrowser.exe）
-.\build\windows\TinyFlashBrowser.exe "https://www.4399.com/flash/zmhj.htm?g=3"
+# 2. 运行（TinyFlashBrowser_console.exe 会在终端实时输出日志；或双击 TinyFlashBrowser.exe）
+.\build\windows\TinyFlashBrowser_console.exe "https://www.4399.com/flash/zmhj.htm?g=3"
 ```
 
 ---
