@@ -1,5 +1,17 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
+
+:: 0. Auto-load Visual Studio x64 MSVC environment so build.bat works in plain PowerShell / CMD
+where cl >nul 2>&1
+if errorlevel 1 call :init_msvc
+where cl >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: MSVC C++ compiler ^(cl.exe^) not found.
+    echo Install Visual Studio Build Tools with "Desktop development with C++":
+    echo   winget install Microsoft.VisualStudio.2022.BuildTools
+    echo Or download the prebuilt ZIP directly from GitHub Releases.
+    exit /b 1
+)
 
 set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
@@ -65,3 +77,15 @@ echo.
 echo == Build complete! Output files:
 dir "%OUT_DIR%\TinyFlashBrowser.exe" "%OUT_DIR%\flash_shim.js" "%OUT_DIR%\NPSWF64_32_0_0_371.dll" 2>nul
 endlocal
+goto :eof
+
+:init_msvc
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" goto :eof
+for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%I"
+if not defined VS_PATH goto :eof
+if exist "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" (
+    echo == [0/3] Auto-loading MSVC x64 environment from %VS_PATH%...
+    call "%VS_PATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
+)
+goto :eof
