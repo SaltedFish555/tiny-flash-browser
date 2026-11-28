@@ -10,6 +10,7 @@
 #include "NetworkProxy.h"
 #include "WebViewHost.h"
 #include "SimpleJson.h"
+#include "DebugDiag.h"
 
 using namespace tfb;
 
@@ -115,6 +116,12 @@ static LRESULT CALLBACK popupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (gApp.webView) gApp.webView->handleMainWindowMessage(msg);
 
+    if (diag::enabled() && (msg == WM_PARENTNOTIFY || msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP ||
+                            msg == WM_MOUSEACTIVATE || msg == WM_ENABLE)) {
+        std::fprintf(stderr, "[UI] mainWnd msg=0x%04X wp=0x%llx lp=0x%llx\n", msg,
+                     (unsigned long long)wp, (unsigned long long)lp);
+    }
+
     switch (msg) {
         case WM_SIZE:
             layoutChildren();
@@ -186,19 +193,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     std::wstring initialUrl;
     std::wstring pluginPath;
     bool forceConsole = false;
+    bool noFlash = false;
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], L"--plugin") == 0 && i + 1 < argc) pluginPath = argv[++i];
         else if (wcscmp(argv[i], L"--console") == 0) forceConsole = true;
+        else if (wcscmp(argv[i], L"--no-flash") == 0) noFlash = true;
         else if (argv[i][0] != L'-' && initialUrl.empty()) initialUrl = argv[i];
     }
     if (argv) LocalFree(argv);
 
     setupConsoleLogging(forceConsole);
-    std::fprintf(stderr, "[TFB] TinyFlashBrowser starting...\n");
+    if (diag::enabled()) {
+        diag::startTee(L"tfb_debug_log.txt");
+        wchar_t cwd[MAX_PATH]{};
+        GetCurrentDirectoryW(MAX_PATH, cwd);
+        std::fprintf(stderr, "[TFB] Debug log file: %s\\tfb_debug_log.txt\n", wideToUtf8(cwd).c_str());
+    }
+    std::fprintf(stderr, "[TFB] TinyFlashBrowser starting...%s\n", noFlash ? " (--no-flash: plugin disabled)" : "");
 
-    if (pluginPath.empty()) pluginPath = PluginHost::findDefaultPluginDll();
+    if (pluginPath.empty() && !noFlash) pluginPath = PluginHost::findDefaultPluginDll();
     std::fprintf(stderr, "[TFB] Plugin DLL: %s\n", pluginPath.empty() ? "(not found)" : wideToUtf8(pluginPath).c_str());
 
     WNDCLASSEXW wc{};
@@ -288,7 +303,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     };
 
     std::string pluginErr;
-    if (pluginPath.empty()) {
+    if (noFlash) {
+        SetWindowTextW(gApp.statusLbl, L"--no-flash: Flash plugin disabled (WebView2 only)");
+    } else if (pluginPath.empty()) {
         std::fprintf(stderr, "[TFB][ERROR] No NPSWF64*.dll found beside exe or in current directory!\n");
         SetWindowTextW(gApp.statusLbl, L"No NPSWF64*.dll found! Place NPSWF64_*.dll beside exe or run fetch_flash_plugin_win.py");
     } else if (PluginHost::shared().start(pluginPath, gApp.mainHwnd, gApp.webHost, hcb, pluginErr)) {
@@ -328,73 +345,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         std::fprintf(stderr, "[TFB][ERROR] WebView2 initialize() failed! Is Microsoft Edge WebView2 Runtime installed?\n");
     }
 
-    DWORD uiTid = GetCurrentThreadId();
-    DWORD myPid = GetCurrentProcessId();
     std::atomic<uint64_t> uiMsgCount{0};
     std::atomic<bool> watchdogStop{false};
-    std::thread watchdog;
-    if (std::getenv("MACFLASH_DEBUG")) {
-        watchdog = std::thread([&uiMsgCount, &watchdogStop, uiTid, myPid]() {
-            uint64_t lastCount = 0;
-            int printed = 0;
-            while (!watchdogStop.load() && printed < 15) {
-                Sleep(2000);
-                if (watchdogStop.load()) break;
-                uint64_t cur = uiMsgCount.load();
-                uint64_t delta = cur - lastCount;
-                lastCount = cur;
-                GUITHREADINFO gti{};
-                gti.cbSize = sizeof(gti);
-                GetGUIThreadInfo(uiTid, &gti);
-                POINT pt{};
-                GetCursorPos(&pt);
-                HWND underMouse = WindowFromPoint(pt);
-                wchar_t umCls[64]{};
-                if (underMouse) GetClassNameW(underMouse, umCls, 63);
-                HWND fg = GetForegroundWindow();
-                wchar_t fgCls[64]{};
-                if (fg) GetClassNameW(fg, fgCls, 63);
-                RECT mr{};
-                if (gApp.mainHwnd) GetWindowRect(gApp.mainHwnd, &mr);
-                std::fprintf(stderr,
-                    "[WATCHDOG] msgs/2s=%llu stage=%s(%llums) en=%d vis=%d rect=(%ld,%ld)-(%ld,%ld) fg=%p(%s) act=%p foc=%p cap=%p flags=0x%lx mouse=(%ld,%ld)->%p(%s)\n",
-                    (unsigned long long)delta, PluginHost::getTraceStage(),
-                    (unsigned long long)PluginHost::getTraceStageMs(),
-                    gApp.mainHwnd ? (int)IsWindowEnabled(gApp.mainHwnd) : -1,
-                    gApp.mainHwnd ? (int)IsWindowVisible(gApp.mainHwnd) : -1,
-                    mr.left, mr.top, mr.right, mr.bottom,
-                    (void *)fg, wideToUtf8(fgCls).c_str(),
-                    (void *)gti.hwndActive, (void *)gti.hwndFocus, (void *)gti.hwndCapture,
-                    (unsigned long)gti.flags,
-                    pt.x, pt.y, (void *)underMouse, wideToUtf8(umCls).c_str());
-                if (printed == 0) {
-                    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-                        DWORD pid = 0;
-                        GetWindowThreadProcessId(h, &pid);
-                        if (pid == (DWORD)lp && IsWindowVisible(h)) {
-                            wchar_t c[64]{}, t[64]{};
-                            GetClassNameW(h, c, 63);
-                            GetWindowTextW(h, t, 63);
-                            RECT r{};
-                            GetWindowRect(h, &r);
-                            std::fprintf(stderr, "[WATCHDOG][WIN] hwnd=%p owner=%p cls=%s txt='%s' rect=(%ld,%ld)-(%ld,%ld) style=0x%lx ex=0x%lx\n",
-                                         (void *)h, (void *)GetWindow(h, GW_OWNER),
-                                         wideToUtf8(c).c_str(), wideToUtf8(t).c_str(),
-                                         r.left, r.top, r.right, r.bottom,
-                                         (unsigned long)GetWindowLongW(h, GWL_STYLE),
-                                         (unsigned long)GetWindowLongW(h, GWL_EXSTYLE));
-                        }
-                        return TRUE;
-                    }, (LPARAM)myPid);
-                }
-                printed++;
-            }
-        });
-    }
+    std::thread watchdog = diag::startWatchdog(gApp.mainHwnd, gApp.webHost, gApp.urlEdit, &uiMsgCount, &watchdogStop);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         uiMsgCount.fetch_add(1, std::memory_order_relaxed);
+        diag::noteUiMessage(msg);
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
