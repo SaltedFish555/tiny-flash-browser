@@ -51,7 +51,8 @@ static std::string readFileUtf8(const std::wstring &path) {
 }
 
 WebViewHost::WebViewHost(HWND mainHwnd, HWND webHostHwnd, PluginHost &pluginHost, NetworkProxy &netProxy)
-    : mainHwnd_(mainHwnd), webHostHwnd_(webHostHwnd), pluginHost_(pluginHost), netProxy_(netProxy) {}
+    : mainHwnd_(mainHwnd), webHostHwnd_(webHostHwnd), uiThreadId_(GetCurrentThreadId()),
+      pluginHost_(pluginHost), netProxy_(netProxy) {}
 
 WebViewHost::~WebViewHost() {
     clearAllInstances();
@@ -245,6 +246,10 @@ void WebViewHost::resize() {
 
 void WebViewHost::navigate(const std::wstring &urlOrPath) {
     if (urlOrPath.empty()) return;
+    if (GetCurrentThreadId() != uiThreadId_) {
+        postToUI([this, urlOrPath]() { navigate(urlOrPath); });
+        return;
+    }
     if (!webview_) { pendingUrl_ = urlOrPath; return; }
 
     DWORD attr = GetFileAttributesW(urlOrPath.c_str());
@@ -437,6 +442,7 @@ void WebViewHost::handleNewWindow(ICoreWebView2NewWindowRequestedEventArgs *args
                                  CW_USEDEFAULT, CW_USEDEFAULT, 640, 520,
                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 
+    args->AddRef();
     auto *cb = makeComCb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller *>(
         [popup, args, deferral](HRESULT hr, ICoreWebView2Controller *ctrl) -> HRESULT {
             if (SUCCEEDED(hr) && ctrl) {
@@ -459,6 +465,7 @@ void WebViewHost::handleNewWindow(ICoreWebView2NewWindowRequestedEventArgs *args
                     pwv->Release();
                 }
             }
+            args->Release();
             if (deferral) { deferral->Complete(); deferral->Release(); }
             return S_OK;
         });

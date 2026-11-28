@@ -1,6 +1,9 @@
 #pragma once
 
 #include <windows.h>
+#include <objbase.h>
+#include <unknwn.h>
+#include <eventtoken.h>
 #include <WebView2.h>
 #include <string>
 #include <map>
@@ -47,6 +50,7 @@ private:
 
     HWND mainHwnd_ = nullptr;
     HWND webHostHwnd_ = nullptr;
+    DWORD uiThreadId_ = 0;
     PluginHost &pluginHost_;
     NetworkProxy &netProxy_;
 

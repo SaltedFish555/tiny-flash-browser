@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <objbase.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -52,7 +53,7 @@ int main(int argc, char **argv) {
 
     HostBridgeCallbacks cb;
     cb.onFetchURL = [&](const std::string &instId, const std::string &url, const std::string &,
-                        const std::string &, const std::vector<uint8_t> &, bool wantNotify, uint64_t nid) {
+                        const std::string &, const std::string &, const std::vector<uint8_t> &, bool wantNotify, uint64_t nid) {
         if (url.find("sample_data.txt") != std::string::npos) {
             gotSampleGetUrl.store(true);
             streamBuf(instId, "st_sample", "http://127.0.0.1:8080/sample_data.txt", "text/plain", sample, wantNotify, nid);

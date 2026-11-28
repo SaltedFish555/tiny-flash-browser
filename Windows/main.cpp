@@ -209,7 +209,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     gApp.btnFwd    = mkCtrl(L"BUTTON", L">", 0, ID_BTN_FWD);
     gApp.btnReload = mkCtrl(L"BUTTON", L"R", 0, ID_BTN_RELOAD);
     gApp.urlEdit   = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                     0, 0, 10, 10, gApp.mainHwnd, (HMENU)ID_EDIT_URL, hInst, nullptr);
+                                     0, 0, 10, 10, gApp.mainHwnd, (HMENU)(intptr_t)ID_EDIT_URL, hInst, nullptr);
     SendMessageW(gApp.urlEdit, WM_SETFONT, (WPARAM)uiFont, TRUE);
     gApp.origEditProc = (WNDPROC)SetWindowLongPtrW(gApp.urlEdit, GWLP_WNDPROC, (LONG_PTR)urlEditProc);
 

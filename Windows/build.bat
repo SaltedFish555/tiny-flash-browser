@@ -31,7 +31,7 @@ if not exist "%WV2_LIB%" (
 
 :: 2. Compile TinyFlashBrowser.exe (single self-contained x64 Win32 + static WebView2 binary)
 echo == [2/3] Building TinyFlashBrowser.exe (x64 MSVC)...
-cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE ^
+cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /wd4068 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
     /I"%SCRIPT_DIR%" /I"%WV2_INC%" ^
     "%SCRIPT_DIR%\NPRuntimeWin.cpp" ^
     "%SCRIPT_DIR%\PluginHost.cpp" ^
@@ -46,7 +46,7 @@ if errorlevel 1 exit /b 1
 
 :: 3. Compile WinSmokeTest.exe (headless NPAPI verification binary)
 echo == [3/3] Building WinSmokeTest.exe...
-cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE ^
+cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /wd4068 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
     /I"%SCRIPT_DIR%" ^
     "%SCRIPT_DIR%\NPRuntimeWin.cpp" ^
     "%SCRIPT_DIR%\PluginHost.cpp" ^

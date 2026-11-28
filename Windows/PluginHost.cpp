@@ -1,5 +1,6 @@
 #include "PluginHost.h"
 #include "NPRuntimeWin.h"
+#include <objbase.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
