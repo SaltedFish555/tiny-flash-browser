@@ -40,3 +40,4 @@ jobs:
           path: |
             build/windows/TinyFlashBrowser.exe
             build/windows/flash_shim.js
+            build/windows/NPSWF64_32_0_0_371.dll

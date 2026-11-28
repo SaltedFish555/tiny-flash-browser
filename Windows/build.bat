@@ -58,9 +58,10 @@ cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /wd4068 /DNOMINMAX /DWIN32_LEAN_AND_MEAN
 if errorlevel 1 exit /b 1
 
 copy /Y "%ROOT_DIR%\HostApp\Resources\flash_shim.js" "%OUT_DIR%\flash_shim.js" >nul
+if exist "%ROOT_DIR%\NPSWF64_32_0_0_371.dll" copy /Y "%ROOT_DIR%\NPSWF64_32_0_0_371.dll" "%OUT_DIR%\NPSWF64_32_0_0_371.dll" >nul
 del /Q "%OUT_DIR%\*.obj" >nul 2>&1
 
 echo.
 echo == Build complete! Output files:
-dir "%OUT_DIR%\TinyFlashBrowser.exe" "%OUT_DIR%\flash_shim.js"
+dir "%OUT_DIR%\TinyFlashBrowser.exe" "%OUT_DIR%\flash_shim.js" "%OUT_DIR%\NPSWF64_32_0_0_371.dll" 2>nul
 endlocal

@@ -16,8 +16,9 @@ Windows/vendor/
 *.sock
 *.log
 
-# Windows Flash DLLs & installer archives
+# Windows Flash DLLs & installer archives (windows branch tracks official 32.0.0.371 only)
 *.dll
+!NPSWF64_32_0_0_371.dll
 *.dmg
 *.pkg
 *.msi
