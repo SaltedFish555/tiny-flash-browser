@@ -1,6 +1,6 @@
 # Tiny Flash Browser (Windows & macOS)
 
-一款**超轻量跨平台原生 Flash 浏览器**（macOS 自研核心 **368 KB**，Windows 静态免依赖单体 `TinyFlashBrowser.exe` 仅 **~540 KB**），直接复用系统自带 WebView（Windows `Edge WebView2` / macOS `WKWebView`）运行原版无时间锁 Adobe Flash（64 位 NPAPI），无需打包 150–300 MB 的老版本 Chromium / CEF / Electron。已在 4399 等经典 Flash 页游实机验证可流畅进入并游玩。
+一款**超轻量跨平台原生 Flash 浏览器**（macOS 自研核心 **368 KB**，Windows 静态免依赖单体 `TinyFlashBrowser.exe` 仅 **570 KB**），直接复用系统自带 WebView（Windows `Edge WebView2` / macOS `WKWebView`）运行原版无时间锁 Adobe Flash（64 位 NPAPI），无需打包 150–300 MB 的老版本 Chromium / CEF / Electron。已在 4399 等经典 Flash 页游实机验证可流畅进入并游玩。
 
 > 详细架构设计与“为何如此之小”的拆解，见：[docs/超轻量macOS原生Flash方案说明.md](docs/超轻量macOS原生Flash方案说明.md)
 
@@ -8,7 +8,7 @@
 
 ## 核心特性
 
-- **极致轻量**：自研二进制体积不足 600 KB（macOS 368 KB / Windows 静态单体 ~540 KB），连同原版无时间锁 Flash 插件整体打包分发仅 **11–12 MB**（对比 CEF 87 / Electron 11 通常 150–300 MB）。
+- **极致轻量**：自研二进制体积不足 600 KB（macOS 368 KB / Windows 静态单体 570 KB），连同原版无时间锁 Flash 插件整体打包分发仅 **11–12 MB**（对比 CEF 87 / Electron 11 通常 150–300 MB）。
 - **双平台原生架构**：
   - **Windows x64**：Win32 + 系统内置 `Edge WebView2` + 原生 64 位 NPAPI 宿主，直接加载 `NPSWF64_*.dll` 硬件窗口渲染，绿色免注册 ActiveX，支持高 DPI 缩放与窗口拖拽自适应；
   - **macOS Apple Silicon (`arm64`)**：原生 `arm64` `WKWebView` + Rosetta 2 微型 `x86_64` NPAPI 宿主 + `CAContext` / `CALayerHost` GPU 跨进程零拷贝合成（内置 CoreGraphics 位图渲染回退模式）。
