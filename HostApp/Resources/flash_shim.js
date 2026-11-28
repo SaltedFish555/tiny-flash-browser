@@ -472,6 +472,10 @@
     var clipBy = "";
     var p = targetBox.parentElement;
     while (p && p !== document.body && p !== document.documentElement) {
+      // Chromium gives <object>/<embed> a UA "overflow: clip" and collapses the broken-plugin <object>
+      // wrapper to ~16px, which would clip the real SWF box to 0 height. Never treat them as clippers.
+      var ptag = p.tagName ? p.tagName.toUpperCase() : "";
+      if (p === partner || ptag === "OBJECT" || ptag === "EMBED") { p = p.parentElement; continue; }
       var cs = window.getComputedStyle(p);
       if (cs) {
         var ox = cs.overflowX;

@@ -116,7 +116,8 @@ static LRESULT CALLBACK popupWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (gApp.webView) gApp.webView->handleMainWindowMessage(msg);
 
-    if (diag::enabled() && (msg == WM_PARENTNOTIFY || msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP ||
+    if (diag::enabled() && ((msg == WM_PARENTNOTIFY && LOWORD(wp) != WM_CREATE && LOWORD(wp) != WM_DESTROY) ||
+                            msg == WM_ACTIVATE || msg == WM_ACTIVATEAPP ||
                             msg == WM_MOUSEACTIVATE || msg == WM_ENABLE)) {
         std::fprintf(stderr, "[UI] mainWnd msg=0x%04X wp=0x%llx lp=0x%llx\n", msg,
                      (unsigned long long)wp, (unsigned long long)lp);
@@ -350,7 +351,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     std::thread watchdog = diag::startWatchdog(gApp.mainHwnd, gApp.webHost, gApp.urlEdit, &uiMsgCount, &watchdogStop);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (true) {
+        // Input & paint first: a stream of posted messages (WebView2 COM marshaling, Flash, timers)
+        // must never starve mouse clicks, keyboard and repaint (GetMessageW serves posted msgs before input).
+        BOOL got = PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE | PM_QS_INPUT | PM_QS_PAINT);
+        if (!got) got = PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE);
+        if (!got) { WaitMessage(); continue; }
+        if (msg.message == WM_QUIT) break;
         uiMsgCount.fetch_add(1, std::memory_order_relaxed);
         diag::noteUiMessage(msg);
         TranslateMessage(&msg);
