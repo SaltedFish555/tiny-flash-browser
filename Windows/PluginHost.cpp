@@ -511,10 +511,18 @@ void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
     int fullH = std::max(1, (int)std::llround(inst->geom.height * dpr));
 
     if (!inst->headless && webHostHwnd_) {
-        bool mainVisible = IsWindowVisible(ownerMainHwnd_) && !IsIconic(ownerMainHwnd_);
+        bool mainVis = IsWindowVisible(ownerMainHwnd_) != 0;
+        bool mainIconic = IsIconic(ownerMainHwnd_) != 0;
+        bool mainVisible = mainVis && !mainIconic;
         bool show = mainVisible && !manualHidden_.load() && inst->geom.visible &&
                     inst->geom.visWidth > 0 && inst->geom.visHeight > 0;
         if (!show) {
+            if (std::getenv("MACFLASH_DEBUG")) {
+                std::fprintf(stderr, "[GEOM][HIDE] %s mainVis=%d iconic=%d manHide=%d geomVis=%d vis=(%.0fx%.0f)\n",
+                             inst->instanceId.c_str(), (int)mainVis, (int)mainIconic,
+                             (int)manualHidden_.load(), (int)inst->geom.visible,
+                             inst->geom.visWidth, inst->geom.visHeight);
+            }
             if (inst->isShown) {
                 ShowWindow(inst->containerHwnd, SW_HIDE);
                 inst->isShown = false;

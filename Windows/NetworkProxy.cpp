@@ -291,13 +291,18 @@ void NetworkProxy::runFetchThread(std::string streamId, std::string instanceId, 
 
     host_.deliverStreamOpen(instanceId, streamId, resolvedUrl, mime, contentLen, rawHdrsUtf8, wantNotify, notifyId);
 
+    size_t totalRead = 0;
     std::vector<uint8_t> buf(65536);
     DWORD avail = 0;
     while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
         DWORD toRead = std::min<DWORD>(avail, (DWORD)buf.size());
         DWORD readBytes = 0;
         if (!WinHttpReadData(hRequest, buf.data(), toRead, &readBytes) || readBytes == 0) break;
+        totalRead += readBytes;
         host_.deliverStreamData(instanceId, streamId, std::vector<uint8_t>(buf.begin(), buf.begin() + readBytes));
+    }
+    if (std::getenv("MACFLASH_DEBUG")) {
+        std::fprintf(stderr, "[WinHost][NET-DONE] %s bytes=%zu\n", resolvedUrl.c_str(), totalRead);
     }
     host_.deliverStreamEnd(instanceId, streamId, NPRES_DONE);
 

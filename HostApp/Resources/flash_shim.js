@@ -555,7 +555,6 @@
     attachFlashMethods(el, instanceId);
     if (partner) attachFlashMethods(partner, instanceId);
 
-    var geom = computeRectAndClip(el, partner);
     var entry = {
       instanceId: instanceId,
       domId: domId,
@@ -566,6 +565,8 @@
     activeMap.set(el, entry);
     if (partner) activeMap.set(partner, entry);
     idToEntry.set(instanceId, entry);
+
+    var geom = computeRectAndClip(el, partner);
 
     postHost({
       cmd: "create",

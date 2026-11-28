@@ -126,6 +126,9 @@ static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_COMMAND: {
             int id = LOWORD(wp);
+            if (std::getenv("MACFLASH_DEBUG")) {
+                std::fprintf(stderr, "[UI] WM_COMMAND id=%d notify=%d\n", id, (int)HIWORD(wp));
+            }
             if (id == ID_BTN_BACK && gApp.webView) gApp.webView->goBack();
             else if (id == ID_BTN_FWD && gApp.webView) gApp.webView->goForward();
             else if (id == ID_BTN_RELOAD && gApp.webView) gApp.webView->reload();
@@ -325,11 +328,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         std::fprintf(stderr, "[TFB][ERROR] WebView2 initialize() failed! Is Microsoft Edge WebView2 Runtime installed?\n");
     }
 
+    DWORD uiTid = GetCurrentThreadId();
+    DWORD myPid = GetCurrentProcessId();
     std::atomic<uint64_t> uiMsgCount{0};
     std::atomic<bool> watchdogStop{false};
     std::thread watchdog;
     if (std::getenv("MACFLASH_DEBUG")) {
-        watchdog = std::thread([&uiMsgCount, &watchdogStop]() {
+        watchdog = std::thread([&uiMsgCount, &watchdogStop, uiTid, myPid]() {
             uint64_t lastCount = 0;
             int printed = 0;
             while (!watchdogStop.load() && printed < 15) {
@@ -338,19 +343,50 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                 uint64_t cur = uiMsgCount.load();
                 uint64_t delta = cur - lastCount;
                 lastCount = cur;
+                GUITHREADINFO gti{};
+                gti.cbSize = sizeof(gti);
+                GetGUIThreadInfo(uiTid, &gti);
+                POINT pt{};
+                GetCursorPos(&pt);
+                HWND underMouse = WindowFromPoint(pt);
+                wchar_t umCls[64]{};
+                if (underMouse) GetClassNameW(underMouse, umCls, 63);
                 HWND fg = GetForegroundWindow();
-                wchar_t fgCls[64]{}, fgTxt[64]{};
-                if (fg) { GetClassNameW(fg, fgCls, 63); GetWindowTextW(fg, fgTxt, 63); }
+                wchar_t fgCls[64]{};
+                if (fg) GetClassNameW(fg, fgCls, 63);
                 RECT mr{};
                 if (gApp.mainHwnd) GetWindowRect(gApp.mainHwnd, &mr);
                 std::fprintf(stderr,
-                    "[WATCHDOG] uiMsgs/2s=%llu stage=%s(%llums) mainEnabled=%d mainVis=%d mainRect=(%ld,%ld)-(%ld,%ld) fg=%p(%s:'%s')\n",
+                    "[WATCHDOG] msgs/2s=%llu stage=%s(%llums) en=%d vis=%d rect=(%ld,%ld)-(%ld,%ld) fg=%p(%s) act=%p foc=%p cap=%p flags=0x%lx mouse=(%ld,%ld)->%p(%s)\n",
                     (unsigned long long)delta, PluginHost::getTraceStage(),
                     (unsigned long long)PluginHost::getTraceStageMs(),
                     gApp.mainHwnd ? (int)IsWindowEnabled(gApp.mainHwnd) : -1,
                     gApp.mainHwnd ? (int)IsWindowVisible(gApp.mainHwnd) : -1,
                     mr.left, mr.top, mr.right, mr.bottom,
-                    (void *)fg, wideToUtf8(fgCls).c_str(), wideToUtf8(fgTxt).c_str());
+                    (void *)fg, wideToUtf8(fgCls).c_str(),
+                    (void *)gti.hwndActive, (void *)gti.hwndFocus, (void *)gti.hwndCapture,
+                    (unsigned long)gti.flags,
+                    pt.x, pt.y, (void *)underMouse, wideToUtf8(umCls).c_str());
+                if (printed == 1) {
+                    EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                        DWORD pid = 0;
+                        GetWindowThreadProcessId(h, &pid);
+                        if (pid == (DWORD)lp && IsWindowVisible(h)) {
+                            wchar_t c[64]{}, t[64]{};
+                            GetClassNameW(h, c, 63);
+                            GetWindowTextW(h, t, 63);
+                            RECT r{};
+                            GetWindowRect(h, &r);
+                            std::fprintf(stderr, "[WATCHDOG][WIN] hwnd=%p owner=%p cls=%s txt='%s' rect=(%ld,%ld)-(%ld,%ld) style=0x%lx ex=0x%lx\n",
+                                         (void *)h, (void *)GetWindow(h, GW_OWNER),
+                                         wideToUtf8(c).c_str(), wideToUtf8(t).c_str(),
+                                         r.left, r.top, r.right, r.bottom,
+                                         (unsigned long)GetWindowLongW(h, GWL_STYLE),
+                                         (unsigned long)GetWindowLongW(h, GWL_EXSTYLE));
+                        }
+                        return TRUE;
+                    }, (LPARAM)myPid);
+                }
                 printed++;
             }
         });
