@@ -2,6 +2,7 @@
 #include <commdlg.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <memory>
 #include "PluginHost.h"
@@ -158,21 +159,45 @@ static LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+static void setupConsoleLogging(bool forceNewConsole) {
+    if (GetConsoleWindow() != nullptr) {
+        SetConsoleOutputCP(CP_UTF8);
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+        return;
+    }
+    bool attached = forceNewConsole ? (AllocConsole() != 0) : (AttachConsole(ATTACH_PARENT_PROCESS) != 0);
+    if (attached) {
+        FILE *fp = nullptr;
+        freopen_s(&fp, "CONOUT$", "w", stdout);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+        SetConsoleOutputCP(CP_UTF8);
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     std::wstring initialUrl;
     std::wstring pluginPath;
+    bool forceConsole = false;
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (wcscmp(argv[i], L"--plugin") == 0 && i + 1 < argc) pluginPath = argv[++i];
+        else if (wcscmp(argv[i], L"--console") == 0) forceConsole = true;
         else if (argv[i][0] != L'-' && initialUrl.empty()) initialUrl = argv[i];
     }
     if (argv) LocalFree(argv);
 
+    setupConsoleLogging(forceConsole);
+    std::fprintf(stderr, "[TFB] TinyFlashBrowser starting...\n");
+
     if (pluginPath.empty()) pluginPath = PluginHost::findDefaultPluginDll();
+    std::fprintf(stderr, "[TFB] Plugin DLL: %s\n", pluginPath.empty() ? "(not found)" : wideToUtf8(pluginPath).c_str());
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -253,12 +278,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     std::string pluginErr;
     if (pluginPath.empty()) {
+        std::fprintf(stderr, "[TFB][ERROR] No NPSWF64*.dll found beside exe or in current directory!\n");
         SetWindowTextW(gApp.statusLbl, L"No NPSWF64*.dll found! Place NPSWF64_*.dll beside exe or run fetch_flash_plugin_win.py");
     } else if (PluginHost::shared().start(pluginPath, gApp.mainHwnd, gApp.webHost, hcb, pluginErr)) {
         auto sl = pluginPath.find_last_of(L"\\/");
         gApp.pluginName = (sl != std::wstring::npos) ? pluginPath.substr(sl + 1) : pluginPath;
+        std::fprintf(stderr, "[TFB] NPAPI initialized OK: %s\n", wideToUtf8(gApp.pluginName).c_str());
         SetWindowTextW(gApp.statusLbl, (L"NPAPI Ready (" + gApp.pluginName + L") | Flash Instances: 0").c_str());
     } else {
+        std::fprintf(stderr, "[TFB][ERROR] PluginHost::start failed: %s\n", pluginErr.c_str());
         SetWindowTextW(gApp.statusLbl, utf8ToWide("Plugin load error: " + pluginErr).c_str());
     }
 
@@ -266,8 +294,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     ShowWindow(gApp.mainHwnd, nCmdShow);
     UpdateWindow(gApp.mainHwnd);
 
-    gApp.webView->initialize(
-        findShimJsPath(),
+    std::wstring shimPath = findShimJsPath();
+    std::fprintf(stderr, "[TFB] Using flash_shim.js: %s\n", wideToUtf8(shimPath).c_str());
+    if (!gApp.webView->initialize(
+        shimPath,
         [](const std::wstring &url) { SetWindowTextW(gApp.urlEdit, url.c_str()); },
         [initialUrl]() {
             if (!initialUrl.empty()) {
@@ -283,7 +313,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                     gApp.webView->navigate(L"https://www.4399.com/flash/zmhj.htm?g=3");
                 }
             }
-        });
+        })) {
+        std::fprintf(stderr, "[TFB][ERROR] WebView2 initialize() failed! Is Microsoft Edge WebView2 Runtime installed?\n");
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

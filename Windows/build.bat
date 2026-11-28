@@ -41,19 +41,28 @@ if not exist "%WV2_LIB%" (
     exit /b 1
 )
 
-:: 2. Compile TinyFlashBrowser.exe (single self-contained x64 Win32 + static WebView2 binary)
-echo == [2/3] Building TinyFlashBrowser.exe (x64 MSVC)...
-cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /wd4068 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
+:: 2. Compile TinyFlashBrowser.exe (GUI) and TinyFlashBrowser_console.exe (synchronous PowerShell/CMD logs)
+echo == [2/3] Building TinyFlashBrowser.exe & TinyFlashBrowser_console.exe (x64 MSVC)...
+cl /nologo /c /std:c++17 /EHsc /O2 /MT /W3 /wd4068 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE ^
     /I"%SCRIPT_DIR%" /I"%WV2_INC%" ^
     "%SCRIPT_DIR%\NPRuntimeWin.cpp" ^
     "%SCRIPT_DIR%\PluginHost.cpp" ^
     "%SCRIPT_DIR%\NetworkProxy.cpp" ^
     "%SCRIPT_DIR%\WebViewHost.cpp" ^
     "%SCRIPT_DIR%\main.cpp" ^
-    /Fe:"%OUT_DIR%\TinyFlashBrowser.exe" ^
-    /Fo:"%OUT_DIR%\\" ^
-    /link /SUBSYSTEM:WINDOWS "%WV2_LIB%" ^
-    user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib shell32.lib shlwapi.lib winhttp.lib advapi32.lib version.lib
+    /Fo:"%OUT_DIR%\\"
+if errorlevel 1 exit /b 1
+
+set "WIN_LIBS=user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib shell32.lib shlwapi.lib winhttp.lib advapi32.lib version.lib"
+
+link /nologo /SUBSYSTEM:WINDOWS /OUT:"%OUT_DIR%\TinyFlashBrowser.exe" ^
+    "%OUT_DIR%\NPRuntimeWin.obj" "%OUT_DIR%\PluginHost.obj" "%OUT_DIR%\NetworkProxy.obj" "%OUT_DIR%\WebViewHost.obj" "%OUT_DIR%\main.obj" ^
+    "%WV2_LIB%" %WIN_LIBS%
+if errorlevel 1 exit /b 1
+
+link /nologo /SUBSYSTEM:CONSOLE /ENTRY:wWinMainCRTStartup /OUT:"%OUT_DIR%\TinyFlashBrowser_console.exe" ^
+    "%OUT_DIR%\NPRuntimeWin.obj" "%OUT_DIR%\PluginHost.obj" "%OUT_DIR%\NetworkProxy.obj" "%OUT_DIR%\WebViewHost.obj" "%OUT_DIR%\main.obj" ^
+    "%WV2_LIB%" %WIN_LIBS%
 if errorlevel 1 exit /b 1
 
 :: 3. Compile WinSmokeTest.exe (headless NPAPI verification binary)
@@ -75,7 +84,7 @@ del /Q "%OUT_DIR%\*.obj" >nul 2>&1
 
 echo.
 echo == Build complete! Output files:
-dir "%OUT_DIR%\TinyFlashBrowser.exe" "%OUT_DIR%\flash_shim.js" "%OUT_DIR%\NPSWF64_32_0_0_371.dll" 2>nul
+dir "%OUT_DIR%\TinyFlashBrowser.exe" "%OUT_DIR%\TinyFlashBrowser_console.exe" "%OUT_DIR%\flash_shim.js" "%OUT_DIR%\NPSWF64_32_0_0_371.dll" 2>nul
 endlocal
 goto :eof
 

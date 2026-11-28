@@ -239,6 +239,8 @@ void NetworkProxy::runFetchThread(std::string streamId, std::string instanceId, 
                                    finalBody.empty() ? WINHTTP_NO_REQUEST_DATA : finalBody.data(),
                                    (DWORD)finalBody.size(), (DWORD)finalBody.size(), 0);
     if (!sent || !WinHttpReceiveResponse(hRequest, nullptr)) {
+        std::fprintf(stderr, "[NET][ERROR] %s %s failed (GetLastError=%lu)\n",
+                     method.c_str(), resolvedUrl.c_str(), (unsigned long)GetLastError());
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);

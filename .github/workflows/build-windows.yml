@@ -39,5 +39,6 @@ jobs:
           name: TinyFlashBrowser-win64
           path: |
             build/windows/TinyFlashBrowser.exe
+            build/windows/TinyFlashBrowser_console.exe
             build/windows/flash_shim.js
             build/windows/NPSWF64_32_0_0_371.dll

@@ -2,6 +2,7 @@
 #include "SimpleJson.h"
 #include <shlwapi.h>
 #include <winhttp.h>
+#include <cstdio>
 #include <cwctype>
 #include <atomic>
 #include <fstream>
@@ -86,7 +87,13 @@ void WebViewHost::handleMainWindowMessage(UINT msg) {
 bool WebViewHost::initialize(const std::wstring &shimJsPath,
                              std::function<void(const std::wstring &)> onUrlChanged,
                              std::function<void()> onReady) {
-    shimJs_ = utf8ToWide(readFileUtf8(shimJsPath));
+    std::string rawShim = readFileUtf8(shimJsPath);
+    if (rawShim.empty()) {
+        std::fprintf(stderr, "[WebView2][ERROR] Failed to read flash_shim.js at: %s\n", wideToUtf8(shimJsPath).c_str());
+    } else {
+        std::fprintf(stderr, "[WebView2] Loaded flash_shim.js (%zu bytes)\n", rawShim.size());
+    }
+    shimJs_ = utf8ToWide(rawShim);
     onUrlChanged_ = std::move(onUrlChanged);
     onReady_ = std::move(onReady);
 
@@ -96,13 +103,20 @@ bool WebViewHost::initialize(const std::wstring &shimJsPath,
 
     auto *envCb = makeComCb<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment *>(
         [this](HRESULT hr, ICoreWebView2Environment *env) -> HRESULT {
-            if (FAILED(hr) || !env) return hr;
+            if (FAILED(hr) || !env) {
+                std::fprintf(stderr, "[WebView2][ERROR] CreateCoreWebView2Environment failed: hr=0x%08lX\n", (unsigned long)hr);
+                return hr;
+            }
             env_ = env;
             env_->AddRef();
 
             auto *ctrlCb = makeComCb<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller *>(
                 [this](HRESULT hr2, ICoreWebView2Controller *ctrl) -> HRESULT {
-                    if (FAILED(hr2) || !ctrl) return hr2;
+                    if (FAILED(hr2) || !ctrl) {
+                        std::fprintf(stderr, "[WebView2][ERROR] CreateCoreWebView2Controller failed: hr=0x%08lX\n", (unsigned long)hr2);
+                        return hr2;
+                    }
+                    std::fprintf(stderr, "[WebView2] Controller ready!\n");
                     controller_ = ctrl;
                     controller_->AddRef();
                     controller_->get_CoreWebView2(&webview_);
@@ -200,6 +214,9 @@ bool WebViewHost::initialize(const std::wstring &shimJsPath,
 
     HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userDataFolder.c_str(), nullptr, envCb);
     envCb->Release();
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "[WebView2][ERROR] CreateCoreWebView2EnvironmentWithOptions returned hr=0x%08lX\n", (unsigned long)hr);
+    }
     return SUCCEEDED(hr);
 }
 
@@ -347,8 +364,12 @@ void WebViewHost::handleWebMessage(const std::wstring &jsonMsg, ICoreWebView2Fra
         FlashGeom geom = parseGeom(body.get("geom"));
 
         instances_[instId] = InstEntry{instId, srcURL, pageURL, sourceFrame};
+        std::fprintf(stderr, "[WebView2] Create Flash instance %s src=%s rect=(%.0f,%.0f %.0fx%.0f)\n",
+                     instId.c_str(), srcURL.c_str(), geom.x, geom.y, geom.width, geom.height);
         pluginHost_.createInstance(instId, params, pageURL, env, geom, [this, instId, srcURL, pageURL](bool ok) {
-            if (ok && !srcURL.empty()) {
+            if (!ok) {
+                std::fprintf(stderr, "[WebView2][ERROR] PluginHost::createInstance failed for %s\n", instId.c_str());
+            } else if (!srcURL.empty()) {
                 netProxy_.fetchURL(instId, srcURL, pageURL, "GET", {}, false, 0);
             }
         });

@@ -473,12 +473,14 @@ void PluginHost::createInstance(const std::string &instanceId,
         for (char *p : argv) std::free(p);
 
         if (err != NPERR_NO_ERROR) {
+            std::fprintf(stderr, "[NPAPI][ERROR] NPP_New failed for %s: err=%d\n", instanceId.c_str(), (int)err);
             DestroyWindow(inst->pluginHwnd);
             DestroyWindow(inst->containerHwnd);
             delete inst;
             if (onReady) onReady(false);
             return;
         }
+        std::fprintf(stderr, "[NPAPI] NPP_New OK for %s\n", instanceId.c_str());
 
         instances_[instanceId] = inst;
         applyGeometryOnThread(inst);
