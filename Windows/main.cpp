@@ -367,7 +367,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                     (void *)gti.hwndActive, (void *)gti.hwndFocus, (void *)gti.hwndCapture,
                     (unsigned long)gti.flags,
                     pt.x, pt.y, (void *)underMouse, wideToUtf8(umCls).c_str());
-                if (printed == 1) {
+                if (printed == 0) {
                     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
                         DWORD pid = 0;
                         GetWindowThreadProcessId(h, &pid);

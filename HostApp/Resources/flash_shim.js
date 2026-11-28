@@ -200,12 +200,16 @@
     return elIdToEl.get(id) || document.getElementById(id) || (document.getElementsByName(id)[0]) || null;
   };
 
+  var inEvalDepth = 0;
   window.__macflashEvalWrapped = function (script) {
+    inEvalDepth++;
     try {
       var res = (0, eval)(script);
       return JSON.stringify({ ok: true, result: encodeVal(res) });
     } catch (e) {
       return JSON.stringify({ ok: false, error: String(e), result: { t: "void" } });
+    } finally {
+      inEvalDepth--;
     }
   };
 
@@ -290,6 +294,8 @@
   }
 
   function hasFlashMethodSync(instanceId, name) {
+    // Avoid reentrant window.prompt inside WebView2 ExecuteScript (causes Chromium dialog deadlock)
+    if (inEvalDepth > 0) return false;
     var resp = window.prompt("__macflash_has__:" + JSON.stringify({ instanceId: instanceId, name: name }));
     return resp === "1";
   }
@@ -454,8 +460,10 @@
       }
     }
 
-    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1e9;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 1e9;
+    if (vw <= 0) vw = 1e9;
+    if (vh <= 0) vh = 1e9;
     var cl = Math.max(0, r.left);
     var ct = Math.max(0, r.top);
     var cr = Math.min(vw, r.right);
@@ -464,12 +472,22 @@
     var p = targetBox.parentElement;
     while (p && p !== document.body && p !== document.documentElement) {
       var cs = window.getComputedStyle(p);
-      if (cs && (cs.overflow !== "visible" || cs.overflowX !== "visible" || cs.overflowY !== "visible")) {
-        var parRect = p.getBoundingClientRect();
-        cl = Math.max(cl, parRect.left);
-        ct = Math.max(ct, parRect.top);
-        cr = Math.min(cr, parRect.right);
-        cb = Math.min(cb, parRect.bottom);
+      if (cs) {
+        var ox = cs.overflowX;
+        var oy = cs.overflowY;
+        var clipsX = (ox === "hidden" || ox === "scroll" || ox === "auto" || ox === "clip");
+        var clipsY = (oy === "hidden" || oy === "scroll" || oy === "auto" || oy === "clip");
+        if (clipsX || clipsY) {
+          var parRect = p.getBoundingClientRect();
+          if (clipsX && parRect.width > 0) {
+            cl = Math.max(cl, parRect.left);
+            cr = Math.min(cr, parRect.right);
+          }
+          if (clipsY && parRect.height > 0) {
+            ct = Math.max(ct, parRect.top);
+            cb = Math.min(cb, parRect.bottom);
+          }
+        }
       }
       p = p.parentElement;
     }

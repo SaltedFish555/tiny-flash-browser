@@ -896,6 +896,18 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
     }
 
     if (!callbacks_.onEvalJS) return false;
+
+    // Fire-and-forget async eval for void scripts & ExternalInterface bootstrap definitions.
+    // Pumping nested Win32 messages during WebView2 ExecuteScript triggers Chromium ScriptDialog reentrancy deadlocks!
+    bool isBootstrap = (script.rfind("function __flash__", 0) == 0 ||
+                        script.find("__flash__addCallback") != std::string::npos ||
+                        script.find("__flash__removeCallback") != std::string::npos);
+    if (!outResult || isBootstrap) {
+        callbacks_.onEvalJS(inst->instanceId, script, [](bool, const JsonValue &) {});
+        setTraceStage("idle");
+        return true;
+    }
+
     struct EvalState {
         bool done = false;
         bool ok = false;
@@ -908,7 +920,7 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
         st->done = true;
     });
 
-    ULONGLONG deadline = GetTickCount64() + 3000;
+    ULONGLONG deadline = GetTickCount64() + 1500;
     while (!st->done) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
