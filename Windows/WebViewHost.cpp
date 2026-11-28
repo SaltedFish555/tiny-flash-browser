@@ -353,18 +353,6 @@ void WebViewHost::handleWebMessage(const std::wstring &jsonMsg, ICoreWebView2Fra
     std::string instId = body.getString("instanceId");
     if (cmd.empty() || instId.empty()) return;
 
-    if (std::getenv("MACFLASH_DEBUG")) {
-        if (cmd == "hb") {
-            std::fprintf(stderr, "[JS-HB] %s\n", body.getString("info").c_str());
-            return;
-        }
-        const JsonValue *g = body.get("geom");
-        if (g && g->type == JsonValue::Object && !g->getString("dbg").empty()) {
-            std::fprintf(stderr, "[GEOM-DBG] %s %s %s\n", cmd.c_str(), instId.c_str(), g->getString("dbg").c_str());
-        }
-    }
-    if (cmd == "hb") return;
-
     if (cmd == "create") {
         std::map<std::string, std::string> params;
         if (auto *p = body.get("params"); p && p->type == JsonValue::Object) {

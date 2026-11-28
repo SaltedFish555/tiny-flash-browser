@@ -469,7 +469,6 @@
     var cr = Math.min(vw, r.right);
     var cb = Math.min(vh, r.bottom);
 
-    var clipBy = "";
     var p = targetBox.parentElement;
     while (p && p !== document.body && p !== document.documentElement) {
       // Chromium gives <object>/<embed> a UA "overflow: clip" and collapses the broken-plugin <object>
@@ -484,13 +483,6 @@
         var clipsY = (oy === "hidden" || oy === "scroll" || oy === "auto" || oy === "clip");
         if (clipsX || clipsY) {
           var parRect = p.getBoundingClientRect();
-          if (clipBy.length < 300 && ((clipsY && parRect.height > 0 && (parRect.top > ct || parRect.bottom < cb)) ||
-                                      (clipsX && parRect.width > 0 && (parRect.left > cl || parRect.right < cr)))) {
-            clipBy += " " + p.tagName + (p.id ? "#" + p.id : "") +
-                      (typeof p.className === "string" && p.className ? "." + p.className.split(/\s+/)[0] : "") +
-                      "[" + Math.round(parRect.left) + "," + Math.round(parRect.top) + "," +
-                      Math.round(parRect.right) + "," + Math.round(parRect.bottom) + "]";
-          }
           if (clipsX && parRect.width > 0) {
             cl = Math.max(cl, parRect.left);
             cr = Math.min(cr, parRect.right);
@@ -516,14 +508,7 @@
     var occluded = fOff.occluded || isElementOccludedByTopPopup(r);
     var visible = (!hiddenByCss && !occluded &&
                    r.width > 0 && r.height > 0 && visR > visL && visB > visT);
-    var dbg = "";
-    if (!visible) {
-      dbg = "vw=" + vw + " vh=" + vh + " r=(" + Math.round(r.left) + "," + Math.round(r.top) + "," +
-            Math.round(r.right) + "," + Math.round(r.bottom) + ") css=" + hiddenByCss + " occ=" + occluded +
-            " frameOff=(" + Math.round(fOff.x) + "," + Math.round(fOff.y) + ") clip=" + (clipBy || "-");
-    }
     return {
-      dbg: dbg,
       x: absX,
       y: absY,
       width: r.width,
@@ -673,18 +658,8 @@
     } catch (e) {}
     window.addEventListener("scroll", scheduleSync, true);
     window.addEventListener("resize", scheduleSync, true);
-    var hbTick = 0;
     setInterval(function () {
       scanDOM();
-      // Windows debug heartbeat: proves page JS is still running (host only logs it with MACFLASH_DEBUG)
-      if (window.chrome && window.chrome.webview && (++hbTick % 8) === 0 &&
-          (window === window.top || idToEntry.size > 0)) {
-        postHost({
-          cmd: "hb", instanceId: "hb",
-          info: (window === window.top ? "top " : "frame ") + location.host + " t=" + (hbTick / 4) + "s inst=" +
-                idToEntry.size + " vp=" + window.innerWidth + "x" + window.innerHeight + " ready=" + document.readyState
-        });
-      }
     }, 250);
   }
 
