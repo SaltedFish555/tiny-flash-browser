@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
@@ -12,6 +13,32 @@ namespace tfb {
 static constexpr UINT WM_TFB_DRAIN_TASKS = WM_APP + 101;
 static constexpr const char *kWinUserAgent =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+static std::atomic<const char *> gTraceStage{"init"};
+static std::atomic<ULONGLONG> gTraceStageSince{0};
+
+void PluginHost::setTraceStage(const char *stage) {
+    gTraceStage.store(stage, std::memory_order_relaxed);
+    gTraceStageSince.store(GetTickCount64(), std::memory_order_relaxed);
+}
+const char *PluginHost::getTraceStage() { return gTraceStage.load(std::memory_order_relaxed); }
+ULONGLONG PluginHost::getTraceStageMs() {
+    ULONGLONG s = gTraceStageSince.load(std::memory_order_relaxed);
+    ULONGLONG now = GetTickCount64();
+    return (s && now >= s) ? (now - s) : 0;
+}
+
+void PluginHost::dumpDebugState() {
+    for (const auto &kv : instances_) {
+        auto *inst = kv.second;
+        if (!inst || !inst->containerHwnd) continue;
+        RECT r{};
+        GetWindowRect(inst->containerHwnd, &r);
+        std::fprintf(stderr, "[WATCHDOG]   inst=%s vis=%d rect=(%ld,%ld)-(%ld,%ld) dpr=%.2f\n",
+                     kv.first.c_str(), (int)IsWindowVisible(inst->containerHwnd),
+                     r.left, r.top, r.right, r.bottom, inst->geom.dpr);
+    }
+}
 
 static PluginInstanceWin *instFromNPP(NPP npp) {
     return (npp && npp->ndata) ? static_cast<PluginInstanceWin *>(npp->ndata) : nullptr;
@@ -512,6 +539,10 @@ void PluginHost::applyGeometryOnThread(PluginInstanceWin *inst) {
                 ShowWindow(inst->containerHwnd, SW_SHOWNOACTIVATE);
                 inst->isShown = true;
             }
+            if (std::getenv("MACFLASH_DEBUG")) {
+                std::fprintf(stderr, "[GEOM] %s screen=(%d,%d %dx%d) full=(%dx%d) dpr=%.2f\n",
+                             inst->instanceId.c_str(), vx, vy, vw, vh, fullW, fullH, dpr);
+            }
         }
     } else {
         SetWindowPos(inst->pluginHwnd, nullptr, 0, 0, fullW, fullH, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -749,7 +780,9 @@ void PluginHost::deliverStreamData(const std::string &instanceId, const std::str
                 int32_t ready = pluginFuncs_.writeready ? pluginFuncs_.writeready(&inst->npp, &st->npStream) : rem;
                 if (ready <= 0) ready = rem;
                 int32_t toWrite = std::min(rem, ready);
+                setTraceStage("NPP_Write");
                 int32_t w = pluginFuncs_.write(&inst->npp, &st->npStream, st->offset, toWrite, (void *)(chunk.data() + pos));
+                setTraceStage("idle");
                 if (w <= 0) { if (w < 0) st->closed = true; break; }
                 st->offset += w;
                 pos += w;
@@ -824,6 +857,11 @@ void PluginHost::scheduleAsyncCall(NPP npp, void (*func)(void *), void *userData
 bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, NPVariant *outResult) {
     if (outResult) VOID_TO_NPVARIANT(*outResult);
     if (!inst || inst->destroyed) return false;
+    if (std::getenv("MACFLASH_DEBUG")) {
+        std::fprintf(stderr, "[NPAPI][EVAL] tramp=%zu script=%.90s\n",
+                     activeTrampolineStack_.size(), script.c_str());
+    }
+    setTraceStage("evaluateJS");
 
     if (!activeTrampolineStack_.empty() && mainFiber_) {
         // Yield current call fiber directly back to WebView2's ScriptDialogOpening (zero deadlock!)
@@ -877,6 +915,10 @@ bool PluginHost::evaluateJS(PluginInstanceWin *inst, const std::string &script, 
         MsgWaitForMultipleObjects(0, nullptr, FALSE, rem, QS_ALLINPUT);
     }
     if (st->done && st->ok && outResult) NPRuntimeWin::decodeVariant(st->val, outResult);
+    if (std::getenv("MACFLASH_DEBUG") && !st->done) {
+        std::fprintf(stderr, "[NPAPI][EVAL][TIMEOUT] script=%.90s\n", script.c_str());
+    }
+    setTraceStage("idle");
     return st->done && st->ok;
 }
 

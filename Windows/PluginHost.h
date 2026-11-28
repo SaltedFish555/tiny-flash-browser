@@ -142,6 +142,10 @@ public:
 
     const NPPluginFuncs &pluginFuncs() const { return pluginFuncs_; }
     static std::wstring findDefaultPluginDll();
+    static void setTraceStage(const char *stage);
+    static const char *getTraceStage();
+    static ULONGLONG getTraceStageMs();
+    void dumpDebugState();
 
 private:
     PluginHost() = default;

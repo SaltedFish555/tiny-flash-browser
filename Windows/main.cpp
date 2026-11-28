@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <memory>
 #include "PluginHost.h"
@@ -215,6 +216,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     pwc.lpszClassName = L"TinyFlashPopupWindow";
     RegisterClassExW(&pwc);
 
+    WNDCLASSEXW hwc{};
+    hwc.cbSize = sizeof(hwc);
+    hwc.lpfnWndProc = DefWindowProcW;
+    hwc.hInstance = hInst;
+    hwc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    hwc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    hwc.lpszClassName = L"TinyFlashWebHost";
+    RegisterClassExW(&hwc);
+
     gApp.mainHwnd = CreateWindowExW(0, L"TinyFlashMainWindow",
                                     L"Tiny Flash Browser (Windows WebView2 + Native NPAPI)",
                                     WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 800,
@@ -238,7 +248,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     gApp.btnToggle = mkCtrl(L"BUTTON", L"Hide Flash", 0, ID_BTN_TOGGLE);
     gApp.btnOpen   = mkCtrl(L"BUTTON", L"Open SWF/HTML", 0, ID_BTN_OPEN);
-    gApp.webHost   = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+    gApp.webHost   = CreateWindowExW(0, L"TinyFlashWebHost", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                                      0, 0, 10, 10, gApp.mainHwnd, nullptr, hInst, nullptr);
     gApp.statusLbl = mkCtrl(L"STATIC", L"Initializing WebView2 + Flash NPAPI...", 0, ID_STATUS);
 
@@ -315,11 +325,45 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         std::fprintf(stderr, "[TFB][ERROR] WebView2 initialize() failed! Is Microsoft Edge WebView2 Runtime installed?\n");
     }
 
+    std::atomic<uint64_t> uiMsgCount{0};
+    std::atomic<bool> watchdogStop{false};
+    std::thread watchdog;
+    if (std::getenv("MACFLASH_DEBUG")) {
+        watchdog = std::thread([&uiMsgCount, &watchdogStop]() {
+            uint64_t lastCount = 0;
+            int printed = 0;
+            while (!watchdogStop.load() && printed < 15) {
+                Sleep(2000);
+                if (watchdogStop.load()) break;
+                uint64_t cur = uiMsgCount.load();
+                uint64_t delta = cur - lastCount;
+                lastCount = cur;
+                HWND fg = GetForegroundWindow();
+                wchar_t fgCls[64]{}, fgTxt[64]{};
+                if (fg) { GetClassNameW(fg, fgCls, 63); GetWindowTextW(fg, fgTxt, 63); }
+                RECT mr{};
+                if (gApp.mainHwnd) GetWindowRect(gApp.mainHwnd, &mr);
+                std::fprintf(stderr,
+                    "[WATCHDOG] uiMsgs/2s=%llu stage=%s(%llums) mainEnabled=%d mainVis=%d mainRect=(%ld,%ld)-(%ld,%ld) fg=%p(%s:'%s')\n",
+                    (unsigned long long)delta, PluginHost::getTraceStage(),
+                    (unsigned long long)PluginHost::getTraceStageMs(),
+                    gApp.mainHwnd ? (int)IsWindowEnabled(gApp.mainHwnd) : -1,
+                    gApp.mainHwnd ? (int)IsWindowVisible(gApp.mainHwnd) : -1,
+                    mr.left, mr.top, mr.right, mr.bottom,
+                    (void *)fg, wideToUtf8(fgCls).c_str(), wideToUtf8(fgTxt).c_str());
+                printed++;
+            }
+        });
+    }
+
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        uiMsgCount.fetch_add(1, std::memory_order_relaxed);
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    watchdogStop.store(true);
+    if (watchdog.joinable()) watchdog.join();
     CoUninitialize();
     return 0;
 }

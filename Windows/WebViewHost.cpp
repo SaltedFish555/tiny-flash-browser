@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 #include <winhttp.h>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cwctype>
 #include <atomic>
@@ -383,12 +384,16 @@ void WebViewHost::handleWebMessage(const std::wstring &jsonMsg, ICoreWebView2Fra
 }
 
 void WebViewHost::handleDialogOpening(ICoreWebView2ScriptDialogOpeningEventArgs *args) {
+    PluginHost::setTraceStage("ScriptDialogOpening");
     COREWEBVIEW2_SCRIPT_DIALOG_KIND kind{};
     args->get_Kind(&kind);
     LPWSTR msgW = nullptr;
     args->get_Message(&msgW);
     std::string msg = msgW ? wideToUtf8(msgW) : "";
     if (msgW) CoTaskMemFree(msgW);
+    if (std::getenv("MACFLASH_DEBUG")) {
+        std::fprintf(stderr, "[WebView2][DIALOG] kind=%d msg=%.100s\n", (int)kind, msg.c_str());
+    }
 
     if (kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT) {
         static const std::string kHas = "__macflash_has__:";
@@ -403,6 +408,7 @@ void WebViewHost::handleDialogOpening(ICoreWebView2ScriptDialogOpeningEventArgs 
             }
             args->put_ResultText(has ? L"1" : L"0");
             args->Accept();
+            PluginHost::setTraceStage("idle");
             return;
         }
         if (msg.rfind(kRpc, 0) == 0) {
@@ -415,6 +421,7 @@ void WebViewHost::handleDialogOpening(ICoreWebView2ScriptDialogOpeningEventArgs 
             }
             args->put_ResultText(utf8ToWide(reply).c_str());
             args->Accept();
+            PluginHost::setTraceStage("idle");
             return;
         }
         if (msg.rfind(kTramp, 0) == 0) {
@@ -432,19 +439,15 @@ void WebViewHost::handleDialogOpening(ICoreWebView2ScriptDialogOpeningEventArgs 
             }
             args->put_ResultText(utf8ToWide(reply).c_str());
             args->Accept();
+            PluginHost::setTraceStage("idle");
             return;
         }
     }
 
-    // Standard webpage alert / confirm fallback
-    if (kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT) {
-        MessageBoxW(mainHwnd_, utf8ToWide(msg).c_str(), L"Alert", MB_OK);
-        args->Accept();
-    } else if (kind == COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM) {
-        if (MessageBoxW(mainHwnd_, utf8ToWide(msg).c_str(), L"Confirm", MB_OKCANCEL) == IDOK) {
-            args->Accept();
-        }
-    }
+    // Never block on a native modal MessageBox (it disables mainHwnd behind Flash overlay!)
+    std::fprintf(stderr, "[WebView2][DIALOG-IGNORED] kind=%d msg=%.120s\n", (int)kind, msg.c_str());
+    args->Accept();
+    PluginHost::setTraceStage("idle");
 }
 
 void WebViewHost::handleNewWindow(ICoreWebView2NewWindowRequestedEventArgs *args) {
