@@ -2,8 +2,9 @@
 setlocal enabledelayedexpansion
 
 set "SCRIPT_DIR=%~dp0"
-for %%I in ("%SCRIPT_DIR%..") do set "ROOT_DIR=%%~fI"
-set "VENDOR_DIR=%SCRIPT_DIR%vendor\webview2"
+if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+for %%I in ("%SCRIPT_DIR%\..") do set "ROOT_DIR=%%~fI"
+set "VENDOR_DIR=%SCRIPT_DIR%\vendor\webview2"
 set "OUT_DIR=%ROOT_DIR%\build\windows"
 
 if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
@@ -32,24 +33,24 @@ if not exist "%WV2_LIB%" (
 echo == [2/3] Building TinyFlashBrowser.exe (x64 MSVC)...
 cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE ^
     /I"%SCRIPT_DIR%" /I"%WV2_INC%" ^
-    "%SCRIPT_DIR%NPRuntimeWin.cpp" ^
-    "%SCRIPT_DIR%PluginHost.cpp" ^
-    "%SCRIPT_DIR%NetworkProxy.cpp" ^
-    "%SCRIPT_DIR%WebViewHost.cpp" ^
-    "%SCRIPT_DIR%main.cpp" ^
+    "%SCRIPT_DIR%\NPRuntimeWin.cpp" ^
+    "%SCRIPT_DIR%\PluginHost.cpp" ^
+    "%SCRIPT_DIR%\NetworkProxy.cpp" ^
+    "%SCRIPT_DIR%\WebViewHost.cpp" ^
+    "%SCRIPT_DIR%\main.cpp" ^
     /Fe:"%OUT_DIR%\TinyFlashBrowser.exe" ^
     /Fo:"%OUT_DIR%\\" ^
     /link /SUBSYSTEM:WINDOWS "%WV2_LIB%" ^
-    user32.lib gdi32.lib ole32.lib comdlg32.lib shell32.lib shlwapi.lib winhttp.lib advapi32.lib version.lib
+    user32.lib gdi32.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib shell32.lib shlwapi.lib winhttp.lib advapi32.lib version.lib
 if errorlevel 1 exit /b 1
 
 :: 3. Compile WinSmokeTest.exe (headless NPAPI verification binary)
 echo == [3/3] Building WinSmokeTest.exe...
 cl /nologo /std:c++17 /EHsc /O2 /MT /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE ^
     /I"%SCRIPT_DIR%" ^
-    "%SCRIPT_DIR%NPRuntimeWin.cpp" ^
-    "%SCRIPT_DIR%PluginHost.cpp" ^
-    "%SCRIPT_DIR%smoke_test.cpp" ^
+    "%SCRIPT_DIR%\NPRuntimeWin.cpp" ^
+    "%SCRIPT_DIR%\PluginHost.cpp" ^
+    "%SCRIPT_DIR%\smoke_test.cpp" ^
     /Fe:"%OUT_DIR%\WinSmokeTest.exe" ^
     /Fo:"%OUT_DIR%\\" ^
     /link /SUBSYSTEM:CONSOLE ^
