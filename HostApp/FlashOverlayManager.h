@@ -16,6 +16,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithTransport:(MFIPCTransport *)transport;
 
 - (void)attachOverlayToContainer:(NSView *)containerView;
+- (void)setOverlayFrame:(NSRect)frame;
 - (void)createOrUpdateViewForInstanceId:(NSString *)instanceId
                               contextId:(uint32_t)contextId
                              renderMode:(NSString *)renderMode

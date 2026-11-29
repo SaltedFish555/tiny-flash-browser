@@ -2,6 +2,7 @@
 #import "PluginLoader.h"
 #import "StreamManager.h"
 #import "NPRuntimeBridge.h"
+#import <objc/runtime.h>
 
 @interface CAContext : NSObject
 + (CAContext *)remoteContextWithOptions:(NSDictionary *)options;
@@ -19,6 +20,9 @@
 @implementation MFTimerBox
 @end
 
+static const void *kMFLayerOwnerKey = &kMFLayerOwnerKey;
+static void (*gOrigGLDraw)(id, SEL, CGLContextObj, CGLPixelFormatObj, CFTimeInterval, const CVTimeStamp *) = NULL;
+
 @interface MFPluginInstance () {
     NPP_t _nppStorage;
     NPWindow _npWindow;
@@ -28,9 +32,40 @@
     NSMutableDictionary<NSNumber *, MFTimerBox *> *_timers;
     uint32_t _nextTimerId;
     BOOL _flushPending;
+    BOOL _hasDirtyRect;
+    CGRect _dirtyRect;
+    CFTimeInterval _lastFlushTime;
+    uint32_t _framesInSec;
+    uint32_t _glFramesInSec;
+    uint32_t _invsInSec;
+    NSTimer *_perfTimer;
     BOOL _useBitmapFallback;
+    BOOL _useHiDPI;
+    double _lastWinW, _lastWinH, _lastClipT, _lastClipL, _lastClipB, _lastClipR;
 }
+- (void)noteGLDraw;
 @end
+
+static void mf_hookedGLDraw(id self, SEL _cmd, CGLContextObj ctx, CGLPixelFormatObj pf, CFTimeInterval t, const CVTimeStamp *ts) {
+    MFPluginInstance *owner = objc_getAssociatedObject(self, kMFLayerOwnerKey);
+    if (owner) [owner noteGLDraw];
+    if (gOrigGLDraw) gOrigGLDraw(self, _cmd, ctx, pf, t, ts);
+}
+
+static void attachGLDrawCounter(CALayer *layer, MFPluginInstance *owner) {
+    if (!layer || !owner) return;
+    if ([layer isKindOfClass:[CAOpenGLLayer class]]) {
+        objc_setAssociatedObject(layer, kMFLayerOwnerKey, owner, OBJC_ASSOCIATION_ASSIGN);
+        if (!gOrigGLDraw) {
+            SEL sel = @selector(drawInCGLContext:pixelFormat:forLayerTime:displayTime:);
+            Method m = class_getInstanceMethod([layer class], sel);
+            if (m) {
+                gOrigGLDraw = (void (*)(id, SEL, CGLContextObj, CGLPixelFormatObj, CFTimeInterval, const CVTimeStamp *))method_getImplementation(m);
+                method_setImplementation(m, (IMP)mf_hookedGLDraw);
+            }
+        }
+    }
+}
 
 @implementation MFPluginInstance
 
@@ -44,7 +79,10 @@
         _transport = transport;
         _timers = [NSMutableDictionary dictionary];
         _nextTimerId = 1;
-        _scaleFactor = 2.0;
+        _visible = YES;
+        const char *hidpiEnv = getenv("MACFLASH_HIDPI");
+        _useHiDPI = (hidpiEnv && strcmp(hidpiEnv, "1") == 0);
+        _scaleFactor = _useHiDPI ? 2.0 : 1.0;
         _envSnapshot = @{};
         _drawingModel = NPDrawingModelInvalidatingCoreAnimation;
         _eventModel = NPEventModelCocoa;
@@ -62,6 +100,10 @@
     return &_nppStorage;
 }
 
+- (void)noteGLDraw {
+    _glFramesInSec++;
+}
+
 - (BOOL)startWithParameters:(NSDictionary<NSString *, NSString *> *)params
                     pageURL:(NSString *)pageURL
                 envSnapshot:(nullable NSDictionary *)envSnapshot
@@ -69,7 +111,7 @@
                      height:(double)height
                 scaleFactor:(double)scaleFactor {
     _pageURL = [pageURL copy] ?: @"";
-    _scaleFactor = scaleFactor > 0 ? scaleFactor : 2.0;
+    _scaleFactor = _useHiDPI ? (scaleFactor > 0 ? scaleFactor : 2.0) : 1.0;
     _width = width > 0 ? width : 300;
     _height = height > 0 ? height : 200;
     if (envSnapshot) {
@@ -79,10 +121,18 @@
     memset(&_nppStorage, 0, sizeof(_nppStorage));
     _nppStorage.ndata = (__bridge void *)self;
 
-    // Build NPAPI argn/argv arrays, ensuring sensible defaults for Flash Player
+    // Build NPAPI argn/argv arrays, forcing wmode="direct" for fastest GPU/CoreAnimation path
+    // unless MACFLASH_KEEP_WMODE=1 is set.
     NSMutableDictionary<NSString *, NSString *> *merged = [params mutableCopy] ?: [NSMutableDictionary dictionary];
     if (!merged[@"type"]) merged[@"type"] = @"application/x-shockwave-flash";
-    if (!merged[@"wmode"]) merged[@"wmode"] = @"direct";
+    if (!getenv("MACFLASH_KEEP_WMODE")) {
+        for (NSString *k in [merged.allKeys copy]) {
+            if ([k.lowercaseString isEqualToString:@"wmode"]) [merged removeObjectForKey:k];
+        }
+        merged[@"wmode"] = @"direct";
+    } else if (!merged[@"wmode"]) {
+        merged[@"wmode"] = @"direct";
+    }
     if (!merged[@"allowscriptaccess"] && !merged[@"allowScriptAccess"]) {
         merged[@"allowScriptAccess"] = @"always";
     }
@@ -148,18 +198,71 @@
     }
 
     [self applyNPWindowWidth:_width height:_height clipTop:0 clipLeft:0 clipBottom:_height clipRight:_width];
-    [CATransaction flush];
+    // Skip expensive synchronous CATransaction flush for tiny hidden probe SWFs (e.g. 10x10 objtest.swf)
+    if (_width > 16.0 || _height > 16.0) {
+        [CATransaction flush];
+    }
 
-    fprintf(stderr, "[Helper] Instance %s ready: contextId=%u drawing=%d event=%d layer=%p\n",
-            _instanceId.UTF8String, _contextId, _drawingModel, _eventModel, (__bridge void *)_pluginLayer);
+    __weak typeof(self) weakSelf = self;
+    _perfTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull t) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s->_destroyed) { [t invalidate]; return; }
+        uint32_t fps = s->_framesInSec;
+        uint32_t inv = s->_invsInSec;
+        uint32_t glDraws = s->_glFramesInSec;
+        s->_glFramesInSec = 0;
+        s->_framesInSec = 0;
+        s->_invsInSec = 0;
+        for (CALayer *sub in s->_pluginLayer.sublayers) {
+            attachGLDrawCounter(sub, s);
+            if (sub.contentsScale != s->_scaleFactor) sub.contentsScale = s->_scaleFactor;
+        }
+        uint32_t reportedFps = glDraws > fps ? glDraws : fps;
+        if (s->_visible && getenv("MACFLASH_DEBUG")) {
+            NSMutableString *subs = [NSMutableString string];
+            for (CALayer *sub in s->_pluginLayer.sublayers) {
+                int asyncFlag = [sub isKindOfClass:[CAOpenGLLayer class]] ? (int)((CAOpenGLLayer *)sub).isAsynchronous : -1;
+                [subs appendFormat:@"%s(%.0fx%.0f@%.1fx async=%d) ", class_getName([sub class]),
+                 sub.bounds.size.width, sub.bounds.size.height, sub.contentsScale, asyncFlag];
+            }
+            fprintf(stderr, "[Helper][PERF] %s glFPS=%u caFPS=%u inv=%u scale=%.1f timers=%lu subs=[%s]\n",
+                    s->_instanceId.UTF8String, glDraws, fps, inv, s->_scaleFactor,
+                    (unsigned long)s->_timers.count, subs.UTF8String);
+        }
+        if (s->_visible && s.transport.isConnected) {
+            [s.transport sendType:MFMsgPerfStats
+                        requestId:0
+                             json:@{
+                                 @"instanceId": s->_instanceId,
+                                 @"fps": @(reportedFps),
+                                 @"invPerSec": @(inv),
+                                 @"scale": @(s->_scaleFactor)
+                             }
+                           binary:nil];
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_perfTimer forMode:NSRunLoopCommonModes];
+
+    fprintf(stderr, "[Helper] Instance %s ready: contextId=%u drawing=%d event=%d scale=%.1f layer=%p(%s)\n",
+            _instanceId.UTF8String, _contextId, _drawingModel, _eventModel, _scaleFactor,
+            (__bridge void *)_pluginLayer,
+            _pluginLayer ? class_getName([_pluginLayer class]) : "nil");
     return YES;
 }
 
 - (void)applyNPWindowWidth:(double)w height:(double)h
                    clipTop:(double)ct clipLeft:(double)cl clipBottom:(double)cb clipRight:(double)cr {
     if (_destroyed) return;
-    _width = MAX(1.0, w);
-    _height = MAX(1.0, h);
+    double nw = MAX(1.0, w);
+    double nh = MAX(1.0, h);
+    if (_lastWinW == nw && _lastWinH == nh &&
+        _lastClipT == ct && _lastClipL == cl && _lastClipB == cb && _lastClipR == cr) {
+        return;
+    }
+    _lastWinW = nw; _lastWinH = nh;
+    _lastClipT = ct; _lastClipL = cl; _lastClipB = cb; _lastClipR = cr;
+    _width = nw;
+    _height = nh;
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -198,7 +301,9 @@
     double w = [json[@"width"] doubleValue];
     double h = [json[@"height"] doubleValue];
     double scale = [json[@"scaleFactor"] doubleValue];
-    if (scale > 0) _scaleFactor = scale;
+    if (_useHiDPI && scale > 0) _scaleFactor = scale;
+    BOOL wasVisible = _visible;
+    if (json[@"visible"]) _visible = [json[@"visible"] boolValue];
     if (json[@"windowOriginX"]) _windowOriginX = [json[@"windowOriginX"] doubleValue];
     if (json[@"windowOriginY"]) _windowOriginY = [json[@"windowOriginY"] doubleValue];
     if (json[@"screenOriginX"]) _screenOriginX = [json[@"screenOriginX"] doubleValue];
@@ -209,8 +314,12 @@
     double cb = json[@"clipBottom"] ? [json[@"clipBottom"] doubleValue] : h;
     double cr = json[@"clipRight"] ? [json[@"clipRight"] doubleValue] : w;
 
+    BOOL geomChanged = (_lastWinW != MAX(1.0, w) || _lastWinH != MAX(1.0, h) ||
+                        _lastClipT != ct || _lastClipL != cl || _lastClipB != cb || _lastClipR != cr);
     [self applyNPWindowWidth:w height:h clipTop:ct clipLeft:cl clipBottom:cb clipRight:cr];
-    [self handleInvalidateRect:NULL];
+    if (_visible && (geomChanged || !wasVisible)) {
+        [self handleInvalidateRect:NULL];
+    }
 }
 
 - (void)updateEnvSnapshot:(NSDictionary *)env {
@@ -224,31 +333,79 @@
     }
 }
 
-- (void)markLayerTreeNeedsDisplay:(CALayer *)layer {
+- (void)markLayer:(CALayer *)layer needsDisplayInRect:(CGRect)dirtyRect {
     if (!layer) return;
-    [layer setNeedsDisplay];
+    [layer setNeedsDisplayInRect:dirtyRect];
     for (CALayer *sub in layer.sublayers) {
-        [self markLayerTreeNeedsDisplay:sub];
+        CGRect subRect = [layer convertRect:dirtyRect toLayer:sub];
+        if (!CGRectIsEmpty(CGRectIntersection(subRect, sub.bounds))) {
+            [self markLayer:sub needsDisplayInRect:subRect];
+        }
+    }
+}
+
+- (void)flushDirtyFrame {
+    _flushPending = NO;
+    if (_destroyed || !_visible || !_hasDirtyRect) {
+        _hasDirtyRect = NO;
+        return;
+    }
+    CGRect dirty = _dirtyRect;
+    _hasDirtyRect = NO;
+    _dirtyRect = CGRectNull;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self markLayer:_pluginLayer needsDisplayInRect:dirty];
+    [CATransaction commit];
+    [CATransaction flush];
+    _lastFlushTime = CACurrentMediaTime();
+    _framesInSec++;
+
+    if (_useBitmapFallback) {
+        [self sendBitmapFallbackFrame];
     }
 }
 
 - (void)handleInvalidateRect:(nullable NPRect *)invalidRect {
     if (_destroyed) return;
     _invalidateCount++;
-    [self markLayerTreeNeedsDisplay:_pluginLayer];
+    _invsInSec++;
+    // Skip rasterization & WindowServer commits for hidden/offscreen instances (e.g. 0x0 or 10x10 probes)
+    if (!_visible) return;
+
+    CGRect r;
+    if (invalidRect && invalidRect->right > invalidRect->left && invalidRect->bottom > invalidRect->top) {
+        double rx = invalidRect->left;
+        double rw = invalidRect->right - invalidRect->left;
+        double rh = invalidRect->bottom - invalidRect->top;
+        double ry = (_pluginLayer && _pluginLayer.geometryFlipped) ? invalidRect->top : (_height - invalidRect->bottom);
+        r = CGRectIntersection(CGRectMake(rx, ry, rw, rh), CGRectMake(0, 0, _width, _height));
+        if (CGRectIsEmpty(r)) return;
+    } else {
+        r = CGRectMake(0, 0, _width, _height);
+    }
+
+    _dirtyRect = _hasDirtyRect ? CGRectUnion(_dirtyRect, r) : r;
+    _hasDirtyRect = YES;
 
     if (!_flushPending) {
         _flushPending = YES;
+        // Coalesce multiple invalidates within one 60Hz frame (~16ms) so we never stall Flash's main thread
+        // with redundant mid-frame synchronous CATransaction flushes.
+        CFTimeInterval elapsed = CACurrentMediaTime() - _lastFlushTime;
+        const CFTimeInterval kFrameInterval = 1.0 / 60.0;
         __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) s = weakSelf;
-            if (!s || s->_destroyed) return;
-            s->_flushPending = NO;
-            [CATransaction flush];
-            if (s->_useBitmapFallback) {
-                [s sendBitmapFallbackFrame];
-            }
-        });
+        if (elapsed >= kFrameInterval) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf flushDirtyFrame];
+            });
+        } else {
+            int64_t delayNs = (int64_t)((kFrameInterval - elapsed) * (double)NSEC_PER_SEC);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_main_queue(), ^{
+                [weakSelf flushDirtyFrame];
+            });
+        }
     }
 }
 
@@ -324,6 +481,7 @@
         }
         active.callback(&s->_nppStorage, tid);
     }];
+    box.timer.tolerance = 0.0;
     [[NSRunLoop mainRunLoop] addTimer:box.timer forMode:NSRunLoopCommonModes];
     _timers[@(tid)] = box;
     return tid;
@@ -405,6 +563,9 @@
     if (_destroyed) return;
     _destroyed = YES;
 
+    [_perfTimer invalidate];
+    _perfTimer = nil;
+
     for (MFTimerBox *box in _timers.allValues) {
         [box.timer invalidate];
     }
@@ -420,6 +581,9 @@
     _nppStorage.pdata = NULL;
     _nppStorage.ndata = NULL;
 
+    for (CALayer *sub in _pluginLayer.sublayers) {
+        objc_setAssociatedObject(sub, kMFLayerOwnerKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    }
     [_pluginLayer removeFromSuperlayer];
     _pluginLayer = nil;
     _rootLayer = nil;

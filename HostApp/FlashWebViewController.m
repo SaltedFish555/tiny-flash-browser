@@ -3,6 +3,7 @@
 #import "FlashOverlayManager.h"
 #import "NetworkStreamProxy.h"
 #import "../Shared/IPCProtocol.h"
+#import <objc/message.h>
 
 @interface MFInstanceMeta : NSObject
 @property (nonatomic, copy) NSString *instanceId;
@@ -13,7 +14,10 @@
 @property (nonatomic, strong) NSDictionary *env;
 @property (nonatomic, strong) NSDictionary *geom;
 @property (nonatomic, assign) BOOL sentToHelper;
+@property (nonatomic, assign) BOOL startedFetch;
 @property (nonatomic, assign) uint32_t contextId;
+@property (nonatomic, assign) uint32_t lastFPS;
+@property (nonatomic, assign) double lastScale;
 @end
 @implementation MFInstanceMeta
 @end
@@ -31,6 +35,7 @@
     NSMutableDictionary<NSString *, MFInstanceMeta *> *_instances;
     NSMutableArray<NSWindow *> *_popupWindows;
     NSString *_helperStatus;
+    NSTimer *_inspectorTimer;
 }
 @end
 
@@ -70,16 +75,31 @@
     }
     cfg.userContentController = ucc;
     [cfg.preferences setValue:@YES forKey:@"allowFileAccessFromFileURLs"];
+    [cfg.preferences setValue:@YES forKey:@"developerExtrasEnabled"];
     @try {
         [cfg setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
     } @catch (NSException *ex) {}
 
     _webView = [[WKWebView alloc] initWithFrame:_containerView.bounds configuration:cfg];
+    if (@available(macOS 13.3, *)) {
+        _webView.inspectable = YES;
+    }
     _webView.customUserAgent = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.2 Safari/605.1.15";
     _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     _webView.navigationDelegate = self;
     _webView.UIDelegate = self;
+    _webView.postsFrameChangedNotifications = YES;
+    _containerView.postsFrameChangedNotifications = YES;
     [_containerView addSubview:_webView];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onLayoutFrameChanged:)
+                                                 name:NSViewFrameDidChangeNotification
+                                               object:_webView];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onLayoutFrameChanged:)
+                                                 name:NSViewFrameDidChangeNotification
+                                               object:_containerView];
 
     _helperManager = [[MFHelperProcessManager alloc] init];
     __weak typeof(self) weakSelf = self;
@@ -104,11 +124,20 @@
     _overlayManager = [[MFFlashOverlayManager alloc] initWithTransport:_helperManager.transport];
     [_overlayManager attachOverlayToContainer:_containerView];
     _streamProxy = [[MFNetworkStreamProxy alloc] initWithTransport:_helperManager.transport webView:_webView];
+
+    __weak typeof(self) weakSelf = self;
+    _inspectorTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        [weakSelf syncOverlayFrameForInspector];
+    }];
+    [self syncOverlayFrameForInspector];
     [self publishStatus];
     return YES;
 }
 
 - (void)shutdown {
+    [_inspectorTimer invalidate];
+    _inspectorTimer = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_streamProxy cancelAll];
     [_overlayManager removeAllViews];
     [_instances removeAllObjects];
@@ -117,13 +146,21 @@
 
 - (void)publishStatus {
     if (!self.onStatusUpdate) return;
-    NSMutableArray<NSString *> *cids = [NSMutableArray array];
+    uint32_t maxFps = 0;
+    double scale = 1.0;
+    BOOL hasFps = NO;
     for (MFInstanceMeta *m in _instances.allValues) {
-        if (m.contextId > 0) [cids addObject:[NSString stringWithFormat:@"%u", m.contextId]];
+        if (m.lastScale > 0) {
+            hasFps = YES;
+            if (m.lastFPS >= maxFps) {
+                maxFps = m.lastFPS;
+                scale = m.lastScale;
+            }
+        }
     }
-    NSString *ctxDesc = cids.count > 0 ? [NSString stringWithFormat:@" | contextId: %@", [cids componentsJoinedByString:@","]] : @"";
+    NSString *fpsDesc = hasFps ? [NSString stringWithFormat:@" | %u FPS (%.0fx)", maxFps, scale] : @"";
     NSString *text = [NSString stringWithFormat:@"%@ | Flash Instances: %lu%@",
-                      _helperStatus, (unsigned long)_instances.count, ctxDesc];
+                      _helperStatus, (unsigned long)_instances.count, fpsDesc];
     self.onStatusUpdate(text);
 }
 
@@ -178,6 +215,105 @@
 - (void)setFlashOverlayHidden:(BOOL)hidden { _overlayManager.manualHidden = hidden; }
 - (BOOL)isFlashOverlayHidden { return _overlayManager.manualHidden; }
 
+- (void)onLayoutFrameChanged:(NSNotification *)note {
+    [self syncOverlayFrameForInspector];
+}
+
+- (void)syncOverlayFrameForInspector {
+    if (!_overlayManager || !_webView || !_containerView) return;
+    // WebKit already resizes _webView.frame inside _containerView to make room for a docked WKInspectorWKWebView.
+    // Matching _overlayView.frame to _webView.frame automatically avoids covering docked DevTools.
+    NSRect target = _webView.frame;
+    @try {
+        id inspector = [_webView valueForKey:@"_inspector"];
+        SEL isVisibleSel = NSSelectorFromString(@"isVisible");
+        SEL inspWebViewSel = NSSelectorFromString(@"inspectorWebView");
+        BOOL visible = NO;
+        if (inspector && [inspector respondsToSelector:isVisibleSel]) {
+            BOOL (*fn)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+            visible = fn(inspector, isVisibleSel);
+        }
+        if (visible && [inspector respondsToSelector:inspWebViewSel]) {
+            id (*fn)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+            NSView *inspView = fn(inspector, inspWebViewSel);
+            // Only subtract if WebKit placed inspView *inside* _webView itself (not as a sibling already excluded)
+            if ([inspView isKindOfClass:[NSView class]] && !inspView.isHidden &&
+                [inspView isDescendantOf:_webView] &&
+                inspView.bounds.size.width > 1.0 && inspView.bounds.size.height > 1.0) {
+                NSRect ir = [inspView convertRect:inspView.bounds toView:_containerView];
+                if (NSIntersectsRect(target, ir) && !NSEqualRects(target, ir)) {
+                    if (ir.origin.y <= target.origin.y + 4.0 && ir.size.width >= target.size.width - 20.0 && NSMaxY(ir) < NSMaxY(target) - 20.0) {
+                        CGFloat cut = MAX(0.0, NSMaxY(ir) - target.origin.y);
+                        target.origin.y += cut;
+                        target.size.height = MAX(0.0, target.size.height - cut);
+                    } else if (NSMaxX(ir) >= NSMaxX(target) - 4.0 && ir.size.height >= target.size.height - 20.0 && ir.origin.x > target.origin.x + 20.0) {
+                        target.size.width = MAX(0.0, ir.origin.x - target.origin.x);
+                    } else if (ir.origin.x <= target.origin.x + 4.0 && ir.size.height >= target.size.height - 20.0 && NSMaxX(ir) < NSMaxX(target) - 20.0) {
+                        CGFloat cut = MAX(0.0, NSMaxX(ir) - target.origin.x);
+                        target.origin.x += cut;
+                        target.size.width = MAX(0.0, target.size.width - cut);
+                    }
+                }
+            }
+        }
+    } @catch (NSException *ex) {}
+    [_overlayManager setOverlayFrame:target];
+}
+
+- (void)toggleDevTools {
+    if (!_webView) return;
+    @try {
+        id inspector = [_webView valueForKey:@"_inspector"];
+        if (!inspector) return;
+        SEL isVisibleSel = NSSelectorFromString(@"isVisible");
+        SEL closeSel = NSSelectorFromString(@"close");
+        SEL showSel = NSSelectorFromString(@"show");
+        SEL detachSel = NSSelectorFromString(@"detach");
+        SEL inspWebViewSel = NSSelectorFromString(@"inspectorWebView");
+        BOOL visible = NO;
+        if ([inspector respondsToSelector:isVisibleSel]) {
+            BOOL (*fn)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+            visible = fn(inspector, isVisibleSel);
+        }
+        if (visible && [inspector respondsToSelector:closeSel]) {
+            void (*fn)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+            fn(inspector, closeSel);
+        } else if ([inspector respondsToSelector:showSel]) {
+            void (*showFn)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+            showFn(inspector, showSel);
+            // Detach into its own window by default so Flash CALayerHost never covers DevTools.
+            // WebKit spins up the Inspector frontend asynchronously (~0.2-0.6s), so retry detach briefly if still attached.
+            if ([inspector respondsToSelector:detachSel]) {
+                void (*detachFn)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+                detachFn(inspector, detachSel);
+                double delays[] = { 0.2, 0.5, 0.9 };
+                __weak typeof(self) weakSelf = self;
+                for (int i = 0; i < 3; i++) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) s = weakSelf;
+                        if (!s || !s->_webView) return;
+                        @try {
+                            id insp2 = [s->_webView valueForKey:@"_inspector"];
+                            if (insp2 && [insp2 respondsToSelector:inspWebViewSel] && [insp2 respondsToSelector:detachSel]) {
+                                id (*wvFn)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+                                NSView *iv = wvFn(insp2, inspWebViewSel);
+                                if ([iv isKindOfClass:[NSView class]] && iv.window == s->_webView.window) {
+                                    void (*dFn)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+                                    dFn(insp2, detachSel);
+                                }
+                            }
+                        } @catch (NSException *ex) {}
+                        [s syncOverlayFrameForInspector];
+                    });
+                }
+            }
+        }
+        [self syncOverlayFrameForInspector];
+    } @catch (NSException *ex) {
+        fprintf(stderr, "[Host][DevTools] toggle failed: %s\n", ex.reason.UTF8String);
+    }
+}
+
 - (void)clearAllInstances {
     for (NSString *instId in [_instances.allKeys copy]) {
         [_streamProxy cancelStreamsForInstanceId:instId];
@@ -224,6 +360,20 @@
                                       @"scaleFactor": @(dpr)
                                   }
                                 binary:nil];
+
+    // Start downloading the main SWF immediately in parallel with Helper's NPP_New.
+    // Because the Unix socket is strictly FIFO, MFMsgStreamOpen always arrives after MFMsgCreateInstance.
+    if (!meta.startedFetch && meta.srcURL.length > 0 && _streamProxy) {
+        meta.startedFetch = YES;
+        NSURL *base = meta.pageURL.length > 0 ? [NSURL URLWithString:meta.pageURL] : _webView.URL;
+        [_streamProxy fetchURL:meta.srcURL
+                 forInstanceId:meta.instanceId
+                       baseURL:base
+                        method:@"GET"
+                      postBody:nil
+                    wantNotify:NO
+                      notifyId:0];
+    }
 }
 
 - (void)flushPendingInstancesToHelper {
@@ -298,8 +448,9 @@
                                                     geometry:meta.geom];
             [self publishStatus];
 
-            // Start streaming main SWF payload to the plugin
-            if (meta.srcURL.length > 0) {
+            // Start streaming main SWF payload if not already prefetched during create
+            if (!meta.startedFetch && meta.srcURL.length > 0) {
+                meta.startedFetch = YES;
                 NSURL *base = meta.pageURL.length > 0 ? [NSURL URLWithString:meta.pageURL] : _webView.URL;
                 [_streamProxy fetchURL:meta.srcURL
                          forInstanceId:instId
@@ -318,6 +469,15 @@
                                                  pixelWidth:[j[@"pixelWidth"] intValue]
                                                 pixelHeight:[j[@"pixelHeight"] intValue]
                                                 bytesPerRow:[j[@"bytesPerRow"] unsignedLongValue]];
+            break;
+        }
+        case MFMsgPerfStats: {
+            MFInstanceMeta *meta = instId ? _instances[instId] : nil;
+            if (meta) {
+                meta.lastFPS = [j[@"fps"] unsignedIntValue];
+                meta.lastScale = [j[@"scale"] doubleValue];
+                [self publishStatus];
+            }
             break;
         }
         case MFMsgGetURL:
@@ -486,7 +646,13 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
                                                   reentrantHandler:^(MFIPCMessage *incoming) {
             if (incoming.type != MFMsgJSEval) [self handleHelperMessage:incoming];
         }];
-        completionHandler([rep.json[@"has"] boolValue] ? @"1" : @"0");
+        BOOL has = [rep.json[@"has"] boolValue];
+        if (getenv("MACFLASH_DEBUG")) {
+            fprintf(stderr, "[Host][HAS] inst=%s name=%s -> %d\n",
+                    [req[@"instanceId"] description].UTF8String,
+                    [req[@"name"] description].UTF8String, (int)has);
+        }
+        completionHandler(has ? @"1" : @"0");
         return;
     }
 
@@ -499,7 +665,13 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
         }
         uint32_t callId = [_helperManager.transport nextRequestId];
         [_helperManager.transport sendType:MFMsgFlashInvoke requestId:callId json:req binary:nil];
-        completionHandler([self waitForFlashInvokeOrTrampolineForCallId:callId]);
+        NSString *resp = [self waitForFlashInvokeOrTrampolineForCallId:callId];
+        if (getenv("MACFLASH_DEBUG")) {
+            fprintf(stderr, "[Host][RPC] inst=%s method=%s -> %.120s\n",
+                    [req[@"instanceId"] description].UTF8String,
+                    [req[@"method"] description].UTF8String, resp.UTF8String);
+        }
+        completionHandler(resp);
         return;
     }
 
@@ -550,6 +722,9 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     popup.releasedWhenClosed = NO;
 
     WKWebView *popupWeb = [[WKWebView alloc] initWithFrame:popup.contentView.bounds configuration:configuration];
+    if (@available(macOS 13.3, *)) {
+        popupWeb.inspectable = YES;
+    }
     popupWeb.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     popupWeb.UIDelegate = self;
     [popup.contentView addSubview:popupWeb];

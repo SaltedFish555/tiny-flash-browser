@@ -118,6 +118,10 @@ static NPError mf_getvalue(NPP instance, NPNVariable variable, void *value) {
             *(NPBool *)value = 0;
             return NPERR_NO_ERROR;
 
+        case 23: // NPNVcontentsScaleFactor (double)
+            *(double *)value = inst ? inst.scaleFactor : 1.0;
+            return NPERR_NO_ERROR;
+
         case NPNVdocumentOrigin: {
             NSString *origin = @"null";
             if (inst && inst.pageURL.length > 0) {

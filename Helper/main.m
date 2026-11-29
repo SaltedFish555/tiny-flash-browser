@@ -4,8 +4,10 @@
 #include <unistd.h>
 #include <signal.h>
 #include <execinfo.h>
+#include <pthread/qos.h>
 
 static dispatch_source_t gParentWatchdog = nil;
+static id gActivityToken = nil;
 
 static void crashHandler(int sig) {
     void *frames[40];
@@ -24,8 +26,9 @@ static void startParentWatchdog(pid_t parentPid) {
     if (!gParentWatchdog) return;
     dispatch_source_set_event_handler(gParentWatchdog, ^{
         fprintf(stderr, "[Helper] Parent process %d exited; shutting down.\n", parentPid);
+        alarm(1); // Never hang as a zombie burning CPU if Adobe Flash stalls in NP_Shutdown
         [[MFPluginLoader sharedLoader] shutdown];
-        exit(0);
+        _exit(0);
     });
     dispatch_resume(gParentWatchdog);
 }
@@ -61,6 +64,12 @@ int main(int argc, const char *argv[]) {
         [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
         [NSApp finishLaunching];
 
+        // Prevent macOS App Nap / Timer Coalescing / E-core throttling on this background helper
+        gActivityToken = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                              reason:@"Real-time Flash plugin rendering"];
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
         startParentWatchdog(parentPid);
 
         NSError *err = nil;
@@ -78,8 +87,9 @@ int main(int argc, const char *argv[]) {
         };
         transport.onDisconnect = ^{
             fprintf(stderr, "[Helper] IPC disconnected; exiting.\n");
+            alarm(1);
             [loader shutdown];
-            exit(0);
+            _exit(0);
         };
 
         // Retry connect briefly while HostApp opens its listening socket

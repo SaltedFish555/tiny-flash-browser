@@ -12,30 +12,30 @@
   // Cross-origin iframe offset support: parent frames answer child frame rect queries
   var cachedParentFrameOffset = { x: 0, y: 0, clipL: 0, clipT: 0, clipR: 1e9, clipB: 1e9, occluded: false };
 
-  function isElementOccludedByTopPopup(rect) {
-    // Only check in top window: detect fixed/high-z-index modals (e.g. 4399 UniLogin popup)
-    if (window !== window.top) return false;
-    var cx = rect.left + rect.width * 0.5;
-    var cy = rect.top + rect.height * 0.5;
+  function isPointOccludedByPopup(cx, cy, targetEl) {
     if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) return false;
     var topEl = document.elementFromPoint(cx, cy);
     if (!topEl) return false;
     var cur = topEl;
     while (cur && cur !== document.body && cur !== document.documentElement) {
       if (activeMap.has(cur)) return false;
+      if (targetEl && (cur === targetEl || cur.contains(targetEl))) return false;
       var cs = window.getComputedStyle(cur);
       if (cs) {
         var pos = cs.position;
         var z = parseInt(cs.zIndex, 10);
-        if ((pos === "fixed" || pos === "absolute") && !isNaN(z) && z >= 99) {
+        var isOverlayPos = (pos === "fixed") || (pos === "absolute" && !isNaN(z) && z >= 10);
+        if (isOverlayPos) {
           var idCls = ((cur.id || "") + " " + (typeof cur.className === "string" ? cur.className : "")).toLowerCase();
           var r = cur.getBoundingClientRect();
-          // Ignore tiny badges/toolbars; match real modal/login/popup overlays
+          // Ignore tiny badges/toolbars; match real modal/login/popup overlays (top window & iframes)
           if (r.width >= 180 && r.height >= 120) {
             if (idCls.indexOf("login") !== -1 || idCls.indexOf("popup") !== -1 ||
                 idCls.indexOf("modal") !== -1 || idCls.indexOf("dialog") !== -1 ||
                 idCls.indexOf("mask") !== -1 || idCls.indexOf("ucenter") !== -1 ||
                 idCls.indexOf("anti") !== -1 || idCls.indexOf("fcm") !== -1 ||
+                idCls.indexOf("reg") !== -1 || idCls.indexOf("ptlogin") !== -1 ||
+                idCls.indexOf("overlay") !== -1 ||
                 pos === "fixed" || cur.tagName === "IFRAME") {
               return true;
             }
@@ -46,6 +46,14 @@
     }
     return false;
   }
+
+  function isElementOccludedByTopPopup(rect, targetEl) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    var cx = rect.left + rect.width * 0.5;
+    return isPointOccludedByPopup(cx, rect.top + rect.height * 0.5, targetEl) ||
+           isPointOccludedByPopup(cx, rect.top + rect.height * 0.35, targetEl);
+  }
+  window.__macflashCheckOccluded = isElementOccludedByTopPopup;
 
   window.addEventListener("message", function (ev) {
     var data = ev.data;
@@ -63,7 +71,7 @@
           var clipT = Math.max(base.clipT, absY);
           var clipR = Math.min(base.clipR, absX + r.width);
           var clipB = Math.min(base.clipB, absY + r.height);
-          var occ = base.occluded || isElementOccludedByTopPopup(r);
+          var occ = base.occluded || isElementOccludedByTopPopup(r, frames[i]);
           try {
             ev.source.postMessage({
               __macflashFrameRectReply: true,
@@ -117,6 +125,11 @@
         if (feStyle && (feStyle.display === "none" || feStyle.visibility === "hidden")) {
           occ = true;
         }
+        try {
+          if (!occ && typeof parentW.__macflashCheckOccluded === "function" && parentW.__macflashCheckOccluded(fr, fe)) {
+            occ = true;
+          }
+        } catch (_) {}
         w = parentW;
       }
       return { x: ox, y: oy, clipL: clipL, clipT: clipT, clipR: clipR, clipB: clipB, occluded: occ };
@@ -452,8 +465,10 @@
       }
     }
 
-    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
-    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    var vw = window.innerWidth || document.documentElement.clientWidth || 1e9;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 1e9;
+    if (vw <= 0) vw = 1e9;
+    if (vh <= 0) vh = 1e9;
     var cl = Math.max(0, r.left);
     var ct = Math.max(0, r.top);
     var cr = Math.min(vw, r.right);
@@ -461,13 +476,25 @@
 
     var p = targetBox.parentElement;
     while (p && p !== document.body && p !== document.documentElement) {
+      var ptag = p.tagName ? p.tagName.toUpperCase() : "";
+      if (p === partner || ptag === "OBJECT" || ptag === "EMBED") { p = p.parentElement; continue; }
       var cs = window.getComputedStyle(p);
-      if (cs && (cs.overflow !== "visible" || cs.overflowX !== "visible" || cs.overflowY !== "visible")) {
-        var parRect = p.getBoundingClientRect();
-        cl = Math.max(cl, parRect.left);
-        ct = Math.max(ct, parRect.top);
-        cr = Math.min(cr, parRect.right);
-        cb = Math.min(cb, parRect.bottom);
+      if (cs) {
+        var ox = cs.overflowX;
+        var oy = cs.overflowY;
+        var clipsX = (ox === "hidden" || ox === "scroll" || ox === "auto" || ox === "clip");
+        var clipsY = (oy === "hidden" || oy === "scroll" || oy === "auto" || oy === "clip");
+        if (clipsX || clipsY) {
+          var parRect = p.getBoundingClientRect();
+          if (clipsX && parRect.width > 0) {
+            cl = Math.max(cl, parRect.left);
+            cr = Math.min(cr, parRect.right);
+          }
+          if (clipsY && parRect.height > 0) {
+            ct = Math.max(ct, parRect.top);
+            cb = Math.min(cb, parRect.bottom);
+          }
+        }
       }
       p = p.parentElement;
     }
@@ -481,7 +508,7 @@
     var visB = Math.min(cb + fOff.y, fOff.clipB);
 
     var hiddenByCss = isNodeHiddenByCSS(el) || isNodeHiddenByCSS(partner);
-    var occluded = fOff.occluded || isElementOccludedByTopPopup(r);
+    var occluded = fOff.occluded || isElementOccludedByTopPopup(r, targetBox);
     var visible = (!hiddenByCss && !occluded &&
                    r.width > 0 && r.height > 0 && visR > visL && visB > visT);
     return {
@@ -553,7 +580,6 @@
     attachFlashMethods(el, instanceId);
     if (partner) attachFlashMethods(partner, instanceId);
 
-    var geom = computeRectAndClip(el, partner);
     var entry = {
       instanceId: instanceId,
       domId: domId,
@@ -564,6 +590,8 @@
     activeMap.set(el, entry);
     if (partner) activeMap.set(partner, entry);
     idToEntry.set(instanceId, entry);
+
+    var geom = computeRectAndClip(el, partner);
 
     postHost({
       cmd: "create",
@@ -644,9 +672,13 @@
     document.addEventListener("DOMContentLoaded", scanDOM);
   }
   window.addEventListener("load", scanDOM);
-  window.addEventListener("beforeunload", function () {
+  function destroyAllLocal() {
     idToEntry.forEach(function (entry) {
       postHost({ cmd: "destroy", instanceId: entry.instanceId });
     });
-  });
+    idToEntry.clear();
+  }
+  window.addEventListener("pagehide", destroyAllLocal);
+  window.addEventListener("unload", destroyAllLocal);
+  window.addEventListener("beforeunload", destroyAllLocal);
 })();

@@ -6,7 +6,12 @@ int main(int argc, const char *argv[]) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        // Basic main menu so Cmd+Q, Cmd+C, Cmd+V, Cmd+R work cleanly
+        MFAppDelegate *delegate = [[MFAppDelegate alloc] init];
+        if (argc > 1 && argv[1][0] != '-') {
+            delegate.initialURL = [NSString stringWithUTF8String:argv[1]];
+        }
+
+        // Basic main menu so Cmd+Q, Cmd+C, Cmd+V, Cmd+R, Cmd+Opt+I work cleanly
         NSMenu *mainMenu = [[NSMenu alloc] init];
         NSMenuItem *appItem = [[NSMenuItem alloc] init];
         NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"MacFlash"];
@@ -22,12 +27,18 @@ int main(int argc, const char *argv[]) {
         [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
         editItem.submenu = editMenu;
         [mainMenu addItem:editItem];
+
+        NSMenuItem *devItem = [[NSMenuItem alloc] init];
+        NSMenu *devMenu = [[NSMenu alloc] initWithTitle:@"Develop"];
+        NSMenuItem *reloadItem = [devMenu addItemWithTitle:@"Reload Page" action:@selector(onReload:) keyEquivalent:@"r"];
+        reloadItem.target = delegate;
+        NSMenuItem *inspectorItem = [devMenu addItemWithTitle:@"Toggle Web Inspector" action:@selector(onToggleDevTools:) keyEquivalent:@"i"];
+        inspectorItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+        inspectorItem.target = delegate;
+        devItem.submenu = devMenu;
+        [mainMenu addItem:devItem];
         [NSApp setMainMenu:mainMenu];
 
-        MFAppDelegate *delegate = [[MFAppDelegate alloc] init];
-        if (argc > 1 && argv[1][0] != '-') {
-            delegate.initialURL = [NSString stringWithUTF8String:argv[1]];
-        }
         [NSApp setDelegate:delegate];
         [NSApp run];
     }

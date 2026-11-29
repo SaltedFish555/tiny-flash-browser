@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reload;
 - (void)setFlashOverlayHidden:(BOOL)hidden;
 - (BOOL)isFlashOverlayHidden;
+- (void)toggleDevTools;
 
 @end
 

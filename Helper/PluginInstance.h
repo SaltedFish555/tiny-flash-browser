@@ -25,6 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NPDrawingModel drawingModel;
 @property (nonatomic, assign) NPEventModel eventModel;
 @property (nonatomic, assign) BOOL transparent;
+@property (nonatomic, assign) BOOL visible;
 @property (nonatomic, assign) BOOL destroyed;
 @property (nonatomic, assign) double width;
 @property (nonatomic, assign) double height;

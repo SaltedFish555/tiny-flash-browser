@@ -45,6 +45,10 @@
     NSButton *reloadBtn = [NSButton buttonWithTitle:@"↻" target:self action:@selector(onReload:)];
     reloadBtn.frame = NSMakeRect(76, 7, 32, 26);
 
+    NSButton *devToolsBtn = [NSButton buttonWithTitle:@"DevTools" target:self action:@selector(onToggleDevTools:)];
+    devToolsBtn.frame = NSMakeRect(bounds.size.width - 304, 7, 78, 26);
+    devToolsBtn.autoresizingMask = NSViewMinXMargin;
+
     NSButton *toggleFlashBtn = [NSButton buttonWithTitle:@"Hide Flash" target:self action:@selector(onToggleFlash:)];
     toggleFlashBtn.frame = NSMakeRect(bounds.size.width - 222, 7, 92, 26);
     toggleFlashBtn.autoresizingMask = NSViewMinXMargin;
@@ -53,7 +57,7 @@
     openBtn.frame = NSMakeRect(bounds.size.width - 126, 7, 118, 26);
     openBtn.autoresizingMask = NSViewMinXMargin;
 
-    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(114, 8, bounds.size.width - 344, 24)];
+    _urlField = [[NSTextField alloc] initWithFrame:NSMakeRect(114, 8, bounds.size.width - 424, 24)];
     _urlField.autoresizingMask = NSViewWidthSizable;
     _urlField.placeholderString = @"Enter URL or local .html / .swf path...";
     _urlField.target = self;
@@ -63,6 +67,7 @@
     [toolbar addSubview:fwdBtn];
     [toolbar addSubview:reloadBtn];
     [toolbar addSubview:_urlField];
+    [toolbar addSubview:devToolsBtn];
     [toolbar addSubview:toggleFlashBtn];
     [toolbar addSubview:openBtn];
     [root addSubview:toolbar];
@@ -124,9 +129,10 @@
     }
 }
 
-- (void)onBack:(id)sender    { [_webController goBack]; }
-- (void)onForward:(id)sender { [_webController goForward]; }
-- (void)onReload:(id)sender  { [_webController reload]; }
+- (void)onBack:(id)sender           { [_webController goBack]; }
+- (void)onForward:(id)sender        { [_webController goForward]; }
+- (void)onReload:(id)sender         { [_webController reload]; }
+- (void)onToggleDevTools:(id)sender { [_webController toggleDevTools]; }
 
 - (void)onURLSubmit:(id)sender {
     [_webController loadURLString:_urlField.stringValue];

@@ -11,10 +11,11 @@
 - (BOOL)isFlipped { return YES; }
 
 - (NSView *)hitTest:(NSPoint)point {
+    if (self.isHidden || !NSPointInRect(point, self.frame)) return nil;
     // Only intercept events inside actual Flash plugin subviews; pass through everything else to WKWebView
+    NSPoint local = [self convertPoint:point fromView:self.superview];
     for (NSView *sub in [self.subviews reverseObjectEnumerator]) {
         if (sub.isHidden) continue;
-        NSPoint local = [self convertPoint:point fromView:self.superview];
         if (NSPointInRect(local, sub.frame)) {
             NSView *hit = [sub hitTest:local];
             if (hit) return hit;
@@ -32,6 +33,7 @@
     BOOL _useBitmap;
     CGPoint _contentOffset; // offset of visible clipped rect relative to full plugin top-left
     CGSize _fullPluginSize;
+    CFTimeInterval _lastMoveSentTime;
 }
 @property (nonatomic, copy) NSString *instanceId;
 @property (nonatomic, weak) MFIPCTransport *transport;
@@ -88,6 +90,37 @@
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidBecomeKeyNotification object:nil];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
+    if (self.window) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onWindowKeyChanged:)
+                                                     name:NSWindowDidBecomeKeyNotification
+                                                   object:self.window];
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(onWindowKeyChanged:)
+                                                     name:NSWindowDidResignKeyNotification
+                                                   object:self.window];
+        [self sendWindowFocus:self.window.isKeyWindow];
+    }
+}
+
+- (void)onWindowKeyChanged:(NSNotification *)note {
+    [self sendWindowFocus:[note.name isEqualToString:NSWindowDidBecomeKeyNotification]];
+}
+
+- (void)sendWindowFocus:(BOOL)focused {
+    [_transport sendType:MFMsgFocusEvent requestId:0 json:@{
+        @"instanceId": _instanceId, @"window": @YES, @"focused": @(focused)
+    } binary:nil];
+}
+
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
     if (_trackingArea) [self removeTrackingArea:_trackingArea];
@@ -115,6 +148,14 @@
 
     self.hidden = !visible;
     self.frame = NSMakeRect(vx, vy, MAX(0, vw), MAX(0, vh));
+    if (getenv("MACFLASH_DEBUG")) {
+        fprintf(stderr, "[Host][GEOM] %s vis=%d frame=(%.0f,%.0f %.0fx%.0f) full=(%.0fx%.0f) superFrame=%s superHidden=%d masks=%d z=%.0f\n",
+                _instanceId.UTF8String, (int)visible, vx, vy, vw, vh, w, h,
+                NSStringFromRect(self.superview.frame).UTF8String,
+                (int)self.superview.isHidden,
+                (int)self.superview.layer.masksToBounds,
+                self.superview.layer.zPosition);
+    }
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -134,6 +175,7 @@
         @"width": @(_fullPluginSize.width),
         @"height": @(_fullPluginSize.height),
         @"scaleFactor": @(dpr),
+        @"visible": @(visible),
         @"clipLeft": @(MAX(0, _contentOffset.x)),
         @"clipTop": @(MAX(0, _contentOffset.y)),
         @"clipRight": @(MIN(_fullPluginSize.width, _contentOffset.x + vw)),
@@ -193,7 +235,12 @@
 - (void)rightMouseUp:(NSEvent *)event     { [self sendMouseKind:@"up" event:event button:1]; }
 - (void)otherMouseDown:(NSEvent *)event   { [self sendMouseKind:@"down" event:event button:(int)event.buttonNumber]; }
 - (void)otherMouseUp:(NSEvent *)event     { [self sendMouseKind:@"up" event:event button:(int)event.buttonNumber]; }
-- (void)mouseMoved:(NSEvent *)event       { [self sendMouseKind:@"move" event:event button:0]; }
+- (void)mouseMoved:(NSEvent *)event {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (now - _lastMoveSentTime < 0.016) return;
+    _lastMoveSentTime = now;
+    [self sendMouseKind:@"move" event:event button:0];
+}
 - (void)mouseEntered:(NSEvent *)event     { [self sendMouseKind:@"enter" event:event button:0]; }
 - (void)mouseExited:(NSEvent *)event      { [self sendMouseKind:@"exit" event:event button:0]; }
 
@@ -292,8 +339,22 @@
     containerView.wantsLayer = YES;
     _overlayView.frame = containerView.bounds;
     _overlayView.wantsLayer = YES;
+    if (@available(macOS 14.0, *)) {
+        _overlayView.clipsToBounds = YES;
+    }
     [containerView addSubview:_overlayView positioned:NSWindowAbove relativeTo:nil];
+    _overlayView.layer.masksToBounds = YES;
     _overlayView.layer.zPosition = 1000;
+}
+
+- (void)setOverlayFrame:(NSRect)frame {
+    if (!NSEqualRects(_overlayView.frame, frame)) {
+        _overlayView.frame = frame;
+    }
+    if (_overlayView.layer) {
+        _overlayView.layer.masksToBounds = YES;
+        _overlayView.layer.zPosition = 1000;
+    }
 }
 
 - (void)createOrUpdateViewForInstanceId:(NSString *)instanceId

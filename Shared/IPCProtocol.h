@@ -16,6 +16,7 @@ typedef NS_ENUM(uint32_t, MFIPCMessageType) {
     MFMsgFrameReady           = 201, // Optional IOSurface / bitmap fallback frame
     MFMsgCursorChange         = 202,
     MFMsgLog                  = 203,
+    MFMsgPerfStats            = 204, // { instanceId, fps, invPerSec, scale }
 
     // Input Events (Host -> Helper)
     MFMsgMouseEvent           = 300,

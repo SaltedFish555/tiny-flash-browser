@@ -101,12 +101,14 @@ static void applyNPAPIPostPayload(NSMutableURLRequest *req, NSData *rawPost) {
 @implementation MFStreamTaskContext
 @end
 
-@interface MFNetworkStreamProxy () <NSURLSessionDataDelegate> {
+@interface MFNetworkStreamProxy () <NSURLSessionDataDelegate, WKHTTPCookieStoreObserver> {
     __weak MFIPCTransport *_transport;
     __weak WKWebView *_webView;
     NSURLSession *_session;
     NSMutableDictionary<NSNumber *, MFStreamTaskContext *> *_tasksById;
     uint64_t _streamSeq;
+    NSArray<NSHTTPCookie *> *_cachedWKCookies;
+    BOOL _hasCachedWKCookies;
 }
 @end
 
@@ -119,12 +121,39 @@ static void applyNPAPIPostPayload(NSMutableURLRequest *req, NSData *rawPost) {
         _webView = webView;
         _tasksById = [NSMutableDictionary dictionary];
         _streamSeq = 1;
+        _cachedWKCookies = @[];
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
         cfg.HTTPShouldSetCookies = YES;
         cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
         _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+
+        WKHTTPCookieStore *cookieStore = webView.configuration.websiteDataStore.httpCookieStore;
+        if (cookieStore) {
+            [cookieStore addObserver:self];
+            [self refreshCachedWKCookies];
+        }
     }
     return self;
+}
+
+- (void)dealloc {
+    [_webView.configuration.websiteDataStore.httpCookieStore removeObserver:self];
+}
+
+- (void)cookiesDidChangeInCookieStore:(WKHTTPCookieStore *)cookieStore {
+    [self refreshCachedWKCookies];
+}
+
+- (void)refreshCachedWKCookies {
+    WKHTTPCookieStore *cookieStore = _webView.configuration.websiteDataStore.httpCookieStore;
+    if (!cookieStore) return;
+    __weak typeof(self) weakSelf = self;
+    [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        s->_cachedWKCookies = cookies ? [cookies copy] : @[];
+        s->_hasCachedWKCookies = YES;
+    }];
 }
 
 - (nullable NSURL *)resolveURLString:(NSString *)urlString relativeTo:(nullable NSURL *)baseURL {
@@ -231,9 +260,13 @@ static void applyNPAPIPostPayload(NSMutableURLRequest *req, NSData *rawPost) {
         [task resume];
     };
 
-    if (cookieStore) {
+    if (_hasCachedWKCookies) {
+        launchRequest(_cachedWKCookies);
+    } else if (cookieStore) {
         [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
-            launchRequest(cookies ?: @[]);
+            self->_cachedWKCookies = cookies ? [cookies copy] : @[];
+            self->_hasCachedWKCookies = YES;
+            launchRequest(self->_cachedWKCookies);
         }];
     } else {
         launchRequest(@[]);
